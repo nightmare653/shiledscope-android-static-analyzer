@@ -330,6 +330,14 @@ body.ai-on .aiplan{display:block}
 .ts-banner.ts-ready{border-left-color:var(--ok)}
 .ts-banner.ts-partial{border-left-color:var(--warn)}
 .ts-banner.ts-insufficient{border-left-color:var(--bad)}
+
+/* post-scan reliability warning (empty result caused by missing tooling) */
+.scanwarn{margin:16px 0;padding:12px 16px;border-radius:10px;border:1px solid var(--line);
+  border-left-width:4px;background:var(--panel);font-size:13.5px;line-height:1.55}
+.scanwarn b,.scanwarn strong{color:var(--txt)}
+.scanwarn u{text-underline-offset:2px}
+.scanwarn.sw-bad{border-left-color:var(--bad);background:#1a1013;color:#ffcccc}
+.scanwarn.sw-warn{border-left-color:var(--warn);background:#1a1509;color:#ffe3bf}
 .ts-top{display:flex;align-items:flex-start;gap:12px}
 .ts-icon{font-size:20px;line-height:1.2}
 .ts-msg{flex:1;min-width:0}
