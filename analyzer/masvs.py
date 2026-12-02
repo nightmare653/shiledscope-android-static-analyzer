@@ -284,11 +284,23 @@ def android_config(a, pkg=None):
     pkg = pkg or "com.pkg"
 
     def attr(tag, name):
-        try:
-            v = a.get_element(tag, name)
-            return None if v is None else str(v).lower()
-        except Exception:
-            return None
+        # androguard 3.x exposed get_element(); 4.x removed it in favour of
+        # get_attribute_value(). The apktool ManifestShim (manifest_fallback)
+        # still provides get_element, so try both and take the first that
+        # answers — otherwise every read throws and "unset" is wrongly assumed,
+        # flagging secure apps (allowBackup="false") and MISSING insecure ones
+        # (debuggable="true" read as None).
+        for meth in ("get_element", "get_attribute_value"):
+            fn = getattr(a, meth, None)
+            if fn is None:
+                continue
+            try:
+                v = fn(tag, name)
+            except Exception:
+                continue
+            if v not in (None, ""):
+                return str(v).lower()
+        return None
 
     ab = attr("application", "allowBackup")
     if ab == "true" or ab is None:

@@ -57,7 +57,7 @@
     const metaRows = isApk ? [
       ["Package", m.package], ["Version", m.version_name],
       ["min / target SDK", `${m.min_sdk ?? "?"} / ${m.target_sdk ?? "?"}`],
-      ["Debuggable", m.debuggable === null ? "?" : String(m.debuggable)],
+      ["Debuggable", m.debuggable === true ? "⚠ Yes — debuggable!" : "No"],
       ["Permissions", m.permissions_count],
     ] : [
       ["Bundle ID", m.bundle_id], ["Version", m.version],
@@ -85,14 +85,19 @@
         </div>
         <div class="card">
           <h2>Protection strength</h2>
-          <div class="gauge">
+          ${(() => {
+            const parts = String(d.rating || "").split(" — capped because ");
+            const main = parts[0], reason = parts[1] || "";
+            return `<div class="gauge">
             <div class="ring" style="--v:${d.score}"><b>${d.score}</b></div>
-            <div>
-              <div class="rating">${esc(d.rating)}</div>
-              <div class="rlabel">heuristic score / 100</div>
+            <div class="gauge-meta">
+              <div class="rating">${esc(main)}</div>
+              <div class="rlabel">protection score / 100</div>
               <div class="pillrow">${pills.join("")}</div>
             </div>
           </div>
+          ${reason ? `<div class="caprule">⚠ Rating capped — ${esc(reason)}</div>` : ""}`;
+          })()}
           ${signingMini(d.signing)}
           ${engineMini(d)}
         </div>
@@ -104,13 +109,14 @@
 
     const protectionHtml =
       mechBlock("Root / Jailbreak detection", "root", d.root, isApk) +
-      mechBlock("SSL / Certificate pinning", "ssl", d.ssl, isApk);
+      mechBlock("SSL / Certificate pinning", "ssl", d.ssl, isApk) +
+      sslObservation(d);
 
     const tamperHtml = tamperBlock(d, isApk);
     const nTamper = ((d.root && d.root.mechanisms) || []).filter(m => TAMPER_IDS.indexOf(m.id || "") !== -1).length;
 
     const findingsHtml = masvsBlock(d.extra || []) || `<p class="empty">No additional findings.</p>`;
-    const surfaceHtml = (ipcBlock(d.ipc || []) + apiBlock(d.api) + surfaceBlock(d.surface))
+    const surfaceHtml = (ipcBlock(d.ipc || []) + apiBlock(d.api) + domainBlock(d.domains) + surfaceBlock(d.surface))
       || `<p class="empty">No attack-surface data harvested.</p>`;
 
     let bypassHtml = fridaBlock(d.frida);
@@ -121,8 +127,14 @@
         <p class="lead">Step-by-step guides for exactly the mechanisms found. Ordered easy → hard.</p>` +
         gs.map(renderGuide).join("") + `</div>`;
     }
+    if (!bypassHtml) {
+      bypassHtml = `<div class="block"><h2>🔓 Bypass</h2><p class="empty">No root/jailbreak or SSL-pinning mechanism was detected, so there's nothing to auto-bypass. If you expected protections, the app may use native or heavily obfuscated checks — try the <b>Dynamic</b> tab to see what fires at runtime.</p></div>`;
+    }
 
     const checklistHtml = window.SSChecklist ? window.SSChecklist.tabHtml(d) : `<p class="empty">Checklist module not loaded.</p>`;
+    const privacyHtml = privacyBlock(d.privacy);
+    const reconHtml = reconTabHtml(d);
+    const dynamicHtml = dynamicTabHtml(d);
 
     const nFindings = (d.extra || []).length;
     const nSurface = (d.ipc ? d.ipc.length : 0) + (d.api && d.api.counts ? (d.api.counts.total || 0) : 0);
@@ -134,6 +146,9 @@
       { id: "tamper", label: "Tamper", icon: "🛡️", badge: nTamper, html: tamperHtml },
       { id: "findings", label: "Findings", badge: nFindings, html: findingsHtml },
       { id: "surface", label: "Attack surface", badge: nSurface, html: surfaceHtml },
+      { id: "privacy", label: "Privacy", icon: "🕵️", badge: (d.privacy && d.privacy.tracker_count) || 0, html: privacyHtml },
+      { id: "recon", label: "Recon", icon: "🔎", html: reconHtml },
+      { id: "dynamic", label: "Dynamic", icon: "📡", html: dynamicHtml },
       { id: "bypass", label: "Bypass", html: bypassHtml || `<p class="empty">No bypass material.</p>` },
       { id: "checklist", label: "Checklist", icon: "✅", html: checklistHtml },
     ];
@@ -159,11 +174,261 @@
     wireFrida(d.frida);
     wireIpc();
     wireExport(d);
+    wireFindings(resultsEl);
     lastResult = d;
     wireAI(d);
+    wireDynamic(d);
     if (window.SSChecklist) window.SSChecklist.wire(d, resultsEl);
     resultsEl.classList.remove("hidden");
     resultsEl.scrollIntoView({ behavior: "smooth", block: "start" });
+  }
+
+  function permissionsBlock(p) {
+    if (!p || !p.count) return "";
+    const bs = p.by_severity || {};
+    let h = `<div class="block"><h3>🔐 Permissions (${p.count}) <span class="lead">${bs.high || 0} high · ${bs.medium || 0} medium · ${bs.low || 0} low</span></h3>` +
+      `<table class="ptable"><thead><tr><th>Permission</th><th>Capability</th><th>How it's abused</th><th>Risk</th></tr></thead><tbody>` +
+      p.permissions.map(x => `<tr><td class="mono">${esc(x.permission)}</td><td>${esc(x.capability)}</td>` +
+        `<td>${esc(x.abuse)}</td><td><span class="sev sev-${esc(x.severity)}">${esc(x.severity)}</span></td></tr>`).join("") +
+      `</tbody></table></div>`;
+    return h;
+  }
+
+  function reconTabHtml(d) {
+    const sfc = d.surface || {};
+    const emails = sfc.emails || [];
+    const trackers = (d.privacy && d.privacy.trackers) || [];
+    const fb = [...new Set(((d.api && d.api.endpoints) || [])
+      .map(e => e.value || "").filter(v => /firebaseio|firebasedatabase/.test(v)))];
+    const hosts = (d.domains && d.domains.hosts) || [];
+    let h = `<div class="block"><h3>📧 Emails (${emails.length})</h3>` +
+      (emails.length
+        ? `<div class="chiplist">${emails.slice(0, 200).map(e => `<span class="chip mono">${esc(e)}</span>`).join("")}</div>`
+          + (emails.length > 200 ? `<p class="dynhint">+${emails.length - 200} more</p>` : "")
+        : `<p class="empty">None found.</p>`) + `</div>`;
+    h += permissionsBlock(d.permissions);
+    if (trackers.length) {
+      h += `<div class="block"><h3>🕵️ Trackers (${trackers.length})</h3><p class="lead">${trackers.map(t => esc(t.name)).join(", ")}</p><p class="dynhint">Full detail in the Privacy tab.</p></div>`;
+    }
+    if (fb.length) {
+      const openN = (d.firebase_probe || []).filter(p => p.readable).length;
+      h += `<div class="block"><h3>🔥 Firebase endpoints (${fb.length})</h3><div class="chips">${fb.slice(0, 20).map(u => `<span class="mono">${esc(u)}</span>`).join("")}</div>` +
+        (d.firebase_probe ? `<p class="lead">Probe: ${openN} publicly readable</p>` : `<p class="dynhint">Run with <code>--probe-firebase</code> to test for public read.</p>`) + `</div>`;
+    }
+    if (hosts.length) {
+      h += `<div class="block"><h3>🌐 Hosts (${hosts.length})</h3><p class="dynhint">Full classification in the Attack surface tab.</p></div>`;
+    }
+    return h || `<p class="empty">No recon data harvested.</p>`;
+  }
+
+  function domainBlock(dom) {
+    if (!dom || !dom.count) return "";
+    const sevOf = f => (f === "cleartext" || f === "dynamic-dns") ? "sev-high"
+      : (f === "internal" || f === "suspect-tld" || f === "bare-ip") ? "sev-medium" : "sev-low";
+    const warns = [];
+    if (dom.internal && dom.internal.length) warns.push(`${dom.internal.length} internal host(s)`);
+    if (dom.dynamic_dns && dom.dynamic_dns.length) warns.push(`${dom.dynamic_dns.length} dynamic-DNS`);
+    if (dom.suspect_tld && dom.suspect_tld.length) warns.push(`${dom.suspect_tld.length} suspicious-TLD`);
+    let h = `<div class="block"><h2>🌐 Domain intelligence (${dom.count})</h2>`;
+    if (warns.length) h += `<p class="lead">${esc(warns.join(" · "))}</p>`;
+    h += `<table class="ptable"><thead><tr><th>Host</th><th>Provider / type</th><th>Flags</th>${dom.resolved ? "<th>Geo</th>" : ""}</tr></thead><tbody>` +
+      (dom.hosts || []).map(x => `<tr><td class="mono">${esc(x.host)}</td>` +
+        `<td>${esc(x.provider || x.category || "")}</td>` +
+        `<td>${(x.flags || []).map(f => `<span class="sev ${sevOf(f)}">${esc(f)}</span>`).join(" ")}</td>` +
+        (dom.resolved ? `<td class="mono">${esc((x.geo || []).join(", "))}</td>` : "") + `</tr>`).join("") +
+      `</tbody></table></div>`;
+    return h;
+  }
+
+  function dynamicTabHtml(d) {
+    const pkg = (d.meta && d.meta.package) || "";
+    return `<div class="block">
+      <h2>📡 Dynamic analysis <span class="pill">runtime</span></h2>
+      <p class="lead">Capture live <code>logcat</code> from a connected device/emulator, flag runtime leaks &amp;
+      protections firing, and correlate them to the static findings. Needs <code>adb</code> + a connected device.
+      Authorized testing only.</p>
+      <div class="dynctl">
+        <label>Device <select id="dynDevice"><option value="">(loading…)</option></select></label>
+        <button class="mini" id="dynRefresh">↻</button>
+        <label>Package <input id="dynPkg" type="text" value="${esc(pkg)}" placeholder="com.example.app"></label>
+        <label>Seconds <input id="dynDur" type="number" value="30" min="3" max="180"></label>
+        <label class="chk"><input type="checkbox" id="dynRelaunch"> relaunch app</label>
+        <button class="primary" id="dynRun">▶ Capture</button>
+      </div>
+      <p class="dynhint">Tip: start the capture, then use the app (log in, open screens, make a request) so its
+      behaviour is recorded.</p>
+      <div id="dynOut"></div>
+
+      <div class="block" style="margin-top:18px">
+        <h3>🗄️ Data at rest <span class="pill">/data/data</span></h3>
+        <p class="lead">Read the app's private sandbox (<code>shared_prefs</code>, <code>databases</code>,
+        <code>files</code>) and flag <b>secrets stored in clear text</b>, world-readable files and
+        unencrypted SQLite DBs. Works over <code>run-as</code> on a <b>debuggable</b> app, or with
+        <b>root</b> on a rooted emulator (Nox / MEmu / Genymotion). Uses the device &amp; package above.</p>
+        <button class="primary" id="dynFilesRun">🔍 Inspect data dir</button>
+        <button class="mini" id="dynPull">⬇ Download folder (.tar)</button>
+        <span id="dynPullMsg" class="dynhint" style="margin-left:8px"></span>
+        <div id="dynFilesOut"></div>
+      </div>
+    </div>`;
+  }
+
+  function renderData(r) {
+    if (!r || !r.ok) return `<div class="aierr">${esc((r && r.error) || "inspection failed")}</div>`;
+    const sev = s => `<span class="sev sev-${esc(s)}">${esc(s)}</span>`;
+    const st = r.stats || {};
+    let h = `<div class="dynsummary">Access: ${esc(r.access || r.method || "?")} · listed ${st.listed || 0} entries · read ${st.read || 0} files</div>`;
+    const f = r.findings || [];
+    h += `<div class="block"><h3>Data-at-rest findings (${f.length})</h3>`;
+    if (!f.length) h += `<p class="empty">Nothing sensitive found in the files read. Launch &amp; log into the app first, then re-run.</p>`;
+    f.forEach(x => {
+      h += `<div class="finding sev-${esc(x.severity)}"><div class="fhead">${sev(x.severity)} <b>${esc(x.title)}</b> <span class="fcount">×${x.count}</span></div>
+        <div class="lead" style="margin:4px 0">${esc(x.why)}</div>` +
+        ((x.examples && x.examples.length) ? `<table class="ptable"><tbody>` +
+          x.examples.map(e => `<tr><td class="mono" style="word-break:break-all">${esc(e.path)}</td><td class="mono" style="word-break:break-all">${esc(e.detail || "")}</td></tr>`).join("") +
+          `</tbody></table>` : "") +
+        `</div>`;
+    });
+    h += `</div>`;
+    // quick file tree (read files first)
+    const files = (r.files || []).filter(x => !x.is_dir);
+    if (files.length) {
+      const flag = x => x.world ? `world-${x.world}` : (x.sqlite ? "sqlite" : (x.read ? "read" : ""));
+      h += `<details class="dfiles"><summary>Files listed (${files.length})</summary><table class="ptable"><tbody>` +
+        files.slice(0, 300).map(x => `<tr><td class="mono" style="width:90px">${esc(x.perms || "")}</td><td class="mono" style="word-break:break-all">${esc(x.path)}</td><td class="mono" style="width:70px">${esc(flag(x))}</td></tr>`).join("") +
+        `</tbody></table></details>`;
+    }
+    return h;
+  }
+
+  function renderDynamic(r) {
+    if (!r || !r.ok) return `<div class="aierr">${esc((r && r.error) || "capture failed")}</div>`;
+    const sev = s => `<span class="sev sev-${esc(s)}">${esc(s)}</span>`;
+    let h = `<div class="dynsummary">Captured ${r.stats ? r.stats.lines : 0} line(s) · pids: ${esc((r.pids || []).join(", ") || "-")}</div>`;
+    const cors = r.correlations || [];
+    if (cors.length) {
+      const ic = { confirm: "✓", contradict: "✗", "leak-source": "!", note: "·" };
+      h += `<div class="block"><h3>Static ↔ dynamic correlation</h3>` +
+        cors.map(c => `<div class="corr corr-${esc(c.kind)}"><b>${ic[c.kind] || "·"}</b> ${esc(c.text)}</div>`).join("") + `</div>`;
+    }
+    const f = r.findings || [];
+    h += `<div class="block"><h3>Runtime findings (${f.length})</h3>`;
+    if (!f.length) h += `<p class="empty">Nothing flagged in this capture.</p>`;
+    f.forEach(x => {
+      h += `<div class="finding sev-${esc(x.severity)}"><div class="fhead">${sev(x.severity)} <b>${esc(x.title)}</b> <span class="fcount">×${x.count}</span></div>
+        <div class="lead" style="margin:4px 0">${esc(x.why)}</div>` +
+        (x.values && x.values.length ? `<div class="mono" style="font-size:12px">${x.values.slice(0, 6).map(esc).join(" | ")}</div>` : "") +
+        (x.examples && x.examples.length ? `<pre class="frscript">${x.examples.map(e => esc("L" + e.line + "  " + e.text)).join("\n")}</pre>` : "") +
+        `</div>`;
+    });
+    h += `</div>`;
+    const doms = r.domains || {};
+    const dk = Object.keys(doms);
+    if (dk.length) {
+      h += `<div class="block"><h3>Domains seen (${dk.length})</h3><table class="ptable"><tbody>` +
+        dk.slice(0, 20).map(k => `<tr><td class="mono" style="text-align:right;width:60px">${doms[k]}</td><td class="mono">${esc(k)}</td></tr>`).join("") +
+        `</tbody></table></div>`;
+    }
+    return h;
+  }
+
+  function wireDynamic(d) {
+    const sel = $("#dynDevice"), refresh = $("#dynRefresh"), run = $("#dynRun"), out = $("#dynOut");
+    if (!sel) return;
+    const loadDevices = () => {
+      sel.innerHTML = "<option value=''>(loading…)</option>";
+      fetch("/api/dynamic/devices").then(r => r.json()).then(j => {
+        const devs = (j.devices || []).filter(x => x.state === "device");
+        sel.innerHTML = devs.length
+          ? devs.map(x => `<option value="${esc(x.serial)}">${esc(x.serial)}</option>`).join("")
+          : "<option value=''>(no devices — connect one)</option>";
+      }).catch(() => { sel.innerHTML = "<option value=''>(adb unavailable)</option>"; });
+    };
+    loadDevices();
+    if (refresh) refresh.onclick = loadDevices;
+    if (run) run.onclick = async () => {
+      const pkg = ($("#dynPkg").value || "").trim();
+      if (!pkg) { out.innerHTML = "<div class='aierr'>Enter a package name.</div>"; return; }
+      const dur = parseInt($("#dynDur").value || "30", 10) || 30;
+      const relaunch = $("#dynRelaunch").checked;
+      out.innerHTML = `<div class="dynrun"><span class='spinner'></span> capturing ${dur}s — use the app now…</div>`;
+      try {
+        const r = await (await fetch("/api/dynamic/capture", {
+          method: "POST", headers: { "content-type": "application/json" },
+          body: JSON.stringify({ package: pkg, serial: sel.value || null, duration: dur, relaunch, static: lastResult })
+        })).json();
+        out.innerHTML = renderDynamic(r);
+      } catch (e) { out.innerHTML = `<div class='aierr'>${esc(String(e))}</div>`; }
+    };
+    const filesRun = $("#dynFilesRun"), filesOut = $("#dynFilesOut");
+    if (filesRun) filesRun.onclick = async () => {
+      const pkg = ($("#dynPkg").value || "").trim();
+      if (!pkg) { filesOut.innerHTML = "<div class='aierr'>Enter a package name above.</div>"; return; }
+      filesOut.innerHTML = `<div class="dynrun"><span class='spinner'></span> reading /data/data/${esc(pkg)} …</div>`;
+      try {
+        const r = await (await fetch("/api/dynamic/files", {
+          method: "POST", headers: { "content-type": "application/json" },
+          body: JSON.stringify({ package: pkg, serial: sel.value || null })
+        })).json();
+        filesOut.innerHTML = renderData(r);
+      } catch (e) { filesOut.innerHTML = `<div class='aierr'>${esc(String(e))}</div>`; }
+    };
+    const pull = $("#dynPull"), pullMsg = $("#dynPullMsg");
+    if (pull) pull.onclick = async () => {
+      const pkg = ($("#dynPkg").value || "").trim();
+      if (!pkg) { pullMsg.textContent = "Enter a package name above."; return; }
+      pull.disabled = true;
+      pullMsg.innerHTML = `<span class='spinner'></span> tarring /data/data/${esc(pkg)} off the device …`;
+      try {
+        const resp = await fetch("/api/dynamic/pull", {
+          method: "POST", headers: { "content-type": "application/json" },
+          body: JSON.stringify({ package: pkg, serial: sel.value || null })
+        });
+        if (!resp.ok) {
+          const j = await resp.json().catch(() => ({}));
+          pullMsg.innerHTML = `<span class="aierr">${esc(j.error || ("HTTP " + resp.status))}</span>`;
+          return;
+        }
+        const blob = await resp.blob();
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url; a.download = pkg + "_data.tar";
+        document.body.appendChild(a); a.click(); a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 4000);
+        pullMsg.textContent = `✓ downloaded ${(blob.size / 1048576).toFixed(1)} MB — ${pkg}_data.tar`;
+      } catch (e) {
+        pullMsg.innerHTML = `<span class="aierr">${esc(String(e))}</span>`;
+      } finally { pull.disabled = false; }
+    };
+  }
+
+  function privacyBlock(p) {
+    if (!p || (!(p.trackers && p.trackers.length) && !(p.permissions && p.permissions.length)))
+      return `<p class="empty">No third-party trackers or sensitive-permission data found.</p>`;
+    const cats = p.categories || {};
+    const catTxt = Object.keys(cats).sort().map(c => `${esc(c)}: ${cats[c]}`).join(" · ");
+    let h = `<div class="block"><h2>🕵️ Third-party trackers (${p.tracker_count || 0})</h2>`;
+    if (catTxt) h += `<p class="lead">${esc(catTxt)}</p>`;
+    if (p.trackers && p.trackers.length) {
+      h += `<table class="ptable"><thead><tr><th>Tracker</th><th>Category</th><th>Package</th></tr></thead><tbody>` +
+        p.trackers.map(t => `<tr><td>${esc(t.name)}</td><td>${esc(t.category)}</td><td class="mono">${esc(t.package)}</td></tr>`).join("") +
+        `</tbody></table>`;
+    } else {
+      h += `<p class="empty">No known tracker SDKs detected.</p>`;
+    }
+    h += `</div>`;
+    if (p.permissions && p.permissions.length) {
+      h += `<div class="block"><h2>📋 Data the app can collect (${p.permissions.length})</h2>
+        <p class="lead">Categories of personal data derived from the app's declared dangerous permissions.</p>
+        <table class="ptable"><thead><tr><th>Data</th><th>Permission</th><th>Sensitivity</th></tr></thead><tbody>` +
+        p.permissions.map(x => `<tr><td>${esc(x.data)}</td><td class="mono">${esc(x.permission)}</td>` +
+          `<td><span class="sev sev-${esc(x.sensitivity)}">${esc(x.sensitivity)}</span></td></tr>`).join("") +
+        `</tbody></table></div>`;
+    }
+    if (p.data_collected && p.data_collected.length) {
+      h += `<div class="notes"><h3>Data summary</h3><p>${p.data_collected.map(esc).join(", ")}</p></div>`;
+    }
+    return h;
   }
 
   function wireTabs(rootEl) {
@@ -277,6 +542,7 @@
     return `<div class="exportbar">
       <span>Export report:</span>
       <button class="mini" id="exHtml">⬇ HTML</button>
+      <button class="mini" id="exPdf">⬇ PDF</button>
       <button class="mini" id="exJson">⬇ JSON</button>
       <button class="mini" id="exSarif">⬇ SARIF</button>
       <button class="mini" id="exBurp">⬇ Burp scope</button>
@@ -420,25 +686,125 @@
   }
 
   const SEV_ORDER = { high: 0, medium: 1, low: 2, info: 3 };
+  const CAT_LABELS = {
+    secret: "🔑 Secrets & credentials", ssl: "🔒 Network / TLS", network: "🌐 Network",
+    config: "⚙️ Configuration", crypto: "🧮 Cryptography", storage: "💾 Data storage",
+    platform: "📱 Platform / IPC", webview: "🪟 WebView", code: "🧩 Dangerous APIs",
+    auth: "🔐 Authentication", signing: "✍️ Code signing", hardening: "🛡️ Binary hardening",
+    permission: "🪪 Permissions", pii: "🙈 Privacy / PII", root: "🧱 Integrity",
+  };
+  const CAT_ORDER = ["secret", "ssl", "network", "config", "crypto", "storage", "platform",
+    "webview", "code", "auth", "signing", "hardening", "permission", "pii"];
+
+  function sevSummary(items) {
+    const c = { high: 0, medium: 0, low: 0, info: 0 };
+    items.forEach(f => { if (c[f.severity] !== undefined) c[f.severity]++; });
+    return `<div class="sevsum">` +
+      ["high", "medium", "low", "info"].map(s =>
+        `<span class="sevpill ${s}"><b>${c[s]}</b> ${s}</span>`).join("") + `</div>`;
+  }
+
   function masvsBlock(items) {
     if (!items || !items.length) return "";
-    const sorted = items.slice().sort((a, b) => (SEV_ORDER[a.severity]??9) - (SEV_ORDER[b.severity]??9));
-    const openBig = sorted.length <= 4 ? "open" : "";
-    return `<div class="block"><h2>🔎 Additional findings (${items.length})</h2>
-      <p class="lead">Extra static checks (secrets, insecure config, weak crypto) — each with location, risk, repro &amp; fix. Not counted in the layer totals.</p>` +
-      sorted.map(f => renderFinding(f, f.severity === "high" ? "open" : openBig)).join("") + `</div>`;
+    const groups = {};
+    items.forEach(f => { (groups[f.category || "other"] = groups[f.category || "other"] || []).push(f); });
+    const cats = Object.keys(groups).sort((a, b) => {
+      const ia = CAT_ORDER.indexOf(a), ib = CAT_ORDER.indexOf(b);
+      return (ia < 0 ? 99 : ia) - (ib < 0 ? 99 : ib);
+    });
+    let h = `<div class="findings-head"><h2>🔎 Findings (${items.length})</h2>
+      ${sevSummary(items)}
+      <div class="filter findings-filter">
+        <button class="on" data-fsev="ALL">All</button>
+        <button data-fsev="high">High</button><button data-fsev="medium">Medium</button>
+        <button data-fsev="low">Low</button><button data-fsev="info">Info</button>
+      </div></div>`;
+    for (const cat of cats) {
+      const gs = groups[cat].slice().sort((a, b) => (SEV_ORDER[a.severity] ?? 9) - (SEV_ORDER[b.severity] ?? 9));
+      const label = CAT_LABELS[cat] || ("📋 " + cat);
+      const worst = gs[0] ? gs[0].severity : "info";
+      h += `<section class="catsec"><h3 class="cathead"><span class="catdot sev-${esc(worst)}"></span>${esc(label)} <span class="catcount">${gs.length}</span></h3>` +
+        gs.map(f => renderFinding(f, f.severity === "high" ? "open" : "")).join("") + `</section>`;
+    }
+    return `<div class="block findings-block">${h}</div>`;
+  }
+
+  function wireFindings(root) {
+    const fb = root.querySelector(".findings-block");
+    if (!fb) return;
+    fb.querySelectorAll(".findings-filter button").forEach(b => b.onclick = () => {
+      fb.querySelectorAll(".findings-filter button").forEach(x => x.classList.toggle("on", x === b));
+      const s = b.dataset.fsev;
+      fb.querySelectorAll("details.finding").forEach(d => {
+        d.style.display = (s === "ALL" || d.classList.contains("sev-" + s)) ? "" : "none";
+      });
+      fb.querySelectorAll(".catsec").forEach(sec => {
+        const any = [...sec.querySelectorAll("details.finding")].some(d => d.style.display !== "none");
+        sec.style.display = any ? "" : "none";
+      });
+    });
+  }
+
+  function certTable(c) {
+    const r = (k, v) => v ? `<tr><td>${esc(k)}</td><td class="mono">${esc(v)}</td></tr>` : "";
+    return `<div class="frow"><span class="fk">Certificate (decoded)</span><span class="fv">
+      <table class="ptable certtbl"><tbody>
+      ${r("Subject (who it's for)", c.subject)}${r("Issuer (who signed it)", c.issuer)}
+      ${r("Self-signed", c.self_signed ? "yes — a root CA" : "no")}${r("Is a CA", c.is_ca ? "yes" : "no")}
+      ${r("Valid from", c.valid_from)}${r("Valid until", c.expires)}
+      ${r("Public key", (c.key_type || "") + (c.key_bits ? " " + c.key_bits + "-bit" : ""))}
+      ${r("Signature", c.sig_algo)}${r("Serial", c.serial)}
+      ${(c.sans && c.sans.length) ? r("Covers (SAN)", c.sans.join(", ")) : ""}
+      ${r("SHA-256 fingerprint", c.sha256)}${r("SHA-1 fingerprint", c.sha1)}
+      </tbody></table>
+      ${c.pem ? `<details class="pemwrap"><summary>Show full certificate (PEM)</summary><pre class="fev">${esc(c.pem)}</pre></details>` : ""}
+      </span></div>`;
+  }
+
+  function sslObservation(d) {
+    const ca = (d.extra || []).find(f => f.id === "nsc-custom-ca");
+    if (!ca) return "";
+    const subj = (ca.cert && ca.cert.subject) || ca.evidence || "";
+    return `<div class="obsbox"><h3>📌 Observation — this app trusts its own private CA</h3>
+      <p class="mono">${esc(subj)}</p>
+      <p>Besides Android's built-in certificate authorities, the app also trusts a certificate shipped
+      inside the APK. There is <b>no certificate pinning</b>, so its HTTPS can still be read with a proxy —
+      you just have to make the proxy's CA trusted the right way:</p>
+      <ul>
+        <li><b>Trusts user CAs</b> → install your Burp/mitmproxy CA from Settings (no root).</li>
+        <li><b>Trusts only the system store</b> (this app) → install the proxy CA as a <b>system</b> cert on
+        a rooted device/emulator (<code>/system/etc/security/cacerts/&lt;hash&gt;.0</code>) — the method we used.</li>
+        <li><b>Pins certificates</b> (not here) → a trusted CA isn't enough; bypass pinning with Frida/objection.</li>
+      </ul>
+      <p class="lead">Full decoded certificate and step-by-step commands are in the
+      <b>Findings</b> tab → “The app bundles and trusts its own private CA”.</p>
+    </div>`;
   }
 
   function jwtRow(j) {
     const issues = (j.issues || []).map(i => `<li>${esc(i)}</li>`).join("");
-    const claims = esc(JSON.stringify(j.claims || {}, null, 1));
-    const exp = j.expired === true ? "expired" : j.expired === false ? "not expired" : "no exp";
-    return `<div class="frow"><span class="fk">JWT decoded</span><span class="fv">
-      <div><span class="badge layer">alg ${esc(j.alg)}</span> <span class="badge layer">${esc(exp)}</span>
-      ${(j.sensitive_claims||[]).length ? `<span class="badge medium">claims: ${esc(j.sensitive_claims.join(", "))}</span>` : ""}</div>
-      ${issues ? `<ul class="steps" style="margin-top:6px">${issues}</ul>` : ""}
-      <pre class="fev" style="margin-top:6px">${claims}</pre></span></div>`;
+    const kv = (o) => Object.keys(o || {}).map(k => {
+      const v = o[k];
+      return `<tr><td class="mono">${esc(k)}</td><td class="mono">${esc(typeof v === "object" ? JSON.stringify(v) : String(v))}</td></tr>`;
+    }).join("");
+    const exp = j.expired === true ? "⚠ expired" : j.expired === false ? "not expired" : "no exp claim";
+    const times = (j.times && Object.keys(j.times).length)
+      ? `<div class="jwt-times">${Object.entries(j.times).map(([k, v]) => `<span class="badge layer">${esc(k)} = ${esc(v)}</span>`).join(" ")}</div>` : "";
+    return `<div class="frow"><span class="fk">JWT (fully decoded)</span><span class="fv">
+      <div class="badges">
+        <span class="badge layer">alg ${esc(j.alg)}</span>
+        ${j.typ ? `<span class="badge layer">typ ${esc(j.typ)}</span>` : ""}
+        ${j.kid ? `<span class="badge layer">kid ${esc(j.kid)}</span>` : ""}
+        <span class="badge ${j.expired ? "sevb high" : "layer"}">${esc(exp)}</span>
+        ${(j.sensitive_claims || []).length ? `<span class="badge medium">sensitive: ${esc(j.sensitive_claims.join(", "))}</span>` : ""}
+      </div>${times}
+      ${issues ? `<ul class="steps jwt-issues">${issues}</ul>` : ""}
+      <div class="jwt-sec">Header</div><table class="ptable jwttbl"><tbody>${kv(j.header)}</tbody></table>
+      <div class="jwt-sec">Payload — every claim</div><table class="ptable jwttbl"><tbody>${kv(j.claims)}</tbody></table>
+      </span></div>`;
   }
+
+  function descHtml(s) { return esc(s).replace(/\n/g, "<br>"); }
 
   function renderFinding(f, open) {
     const steps = (f.reproduce || []).map(s => `<li>${fmtStep(s)}</li>`).join("");
@@ -450,13 +816,15 @@
         <span class="fname">${esc(f.title)}</span>
         <span class="badges"><span class="badge sevb ${esc(f.severity)}">${esc(f.severity)}</span>
         <span class="badge layer">${esc(f.category)}</span>
-        ${f.masvs ? `<span class="badge masvs">${esc(f.masvs)}</span>` : ""}</span>
+        ${f.masvs ? `<span class="badge masvs">${esc(f.masvs)}</span>` : ""}
+        ${f.cwe ? `<span class="badge cwe">${esc(f.cwe)}</span>` : ""}</span>
       </summary>
       <div class="fbody">
         ${row("Location", f.location ? `<code>${esc(f.location)}</code>` : "")}
         ${ev}
+        ${f.cert ? certTable(f.cert) : ""}
         ${f.jwt ? jwtRow(f.jwt) : ""}
-        ${row("Description", esc(f.description || ""))}
+        ${row("Description", descHtml(f.description || ""))}
         ${row("Risk", esc(f.risk || ""))}
         ${steps ? `<div class="frow"><span class="fk">Steps to reproduce</span><span class="fv"><ol class="steps">${steps}</ol></span></div>` : ""}
         ${row("Mitigation", esc(f.mitigation || ""))}
@@ -469,16 +837,32 @@
     if (!fr || !fr.script) return "";
     const warn = (fr.warnings && fr.warnings.length)
       ? `<div class="frwarn">⚠️ ${fr.warnings.map(esc).join("<br>⚠️ ")}</div>` : "";
-    return `<div class="block"><h2>⚡ Auto-generated Frida bypass</h2>
-      <p class="lead">One script wired to <em>only</em> the mechanisms found above — covers: ${fr.hooks.map(esc).join(", ")}.</p>
+    const lines = (fr.script.match(/\n/g) || []).length + 1;
+    const chips = (fr.hooks || []).map(h => `<span class="hookchip">${esc(h)}</span>`).join("");
+    return `<div class="block bypass-block"><h2>⚡ One-click bypass</h2>
+      <p class="lead">A single Frida script wired to <em>only</em> what this app actually uses — no wall of snippets to paste one by one.</p>
+      ${chips ? `<div class="hookchips">Covers: ${chips}</div>` : ""}
       ${warn}
-      <div class="frcmd"><code>${esc(fr.command)}</code>
-        <button class="mini" id="copycmd">copy</button></div>
-      <div class="frbar">
-        <button class="mini" id="dlfrida">⬇ Download shieldscope_bypass.js</button>
-        <button class="mini" id="copyfrida">Copy script</button>
+      <div class="run-steps">
+        <div class="run-step">
+          <div class="run-num">1</div>
+          <div class="run-body"><b>Download the script</b>
+            <div class="frbar">
+              <button class="mini primary" id="dlfrida">⬇ shieldscope_bypass.js</button>
+              <button class="mini" id="copyfrida">Copy script</button>
+            </div>
+          </div>
+        </div>
+        <div class="run-step">
+          <div class="run-num">2</div>
+          <div class="run-body"><b>Run it</b> (device connected, frida-server running)
+            <div class="frcmd"><code>${esc(fr.command)}</code><button class="mini" id="copycmd">copy</button></div>
+            <div class="cap">↳ what it does: launches the app and injects the bypass before it starts, so pinning/root checks never see the real values.</div>
+          </div>
+        </div>
       </div>
-      <pre class="frscript" id="frscript">${esc(fr.script)}</pre>
+      <details class="frscript-wrap"><summary>View the generated script (${lines} lines)</summary>
+        <pre class="frscript" id="frscript">${esc(fr.script)}</pre></details>
       <div class="fdyn ai-f">
         <h3>Dynamic — run &amp; AI bypass agent</h3>
         <p class="lead">Runs on a connected device/emulator (frida-server required). The AI agent writes its own scripts, runs them, and iterates — with Flutter-specific strategies.</p>
@@ -574,6 +958,14 @@
     if (j) j.onclick = () => download(baseName(d) + ".json", JSON.stringify(d, null, 2), "application/json");
     if (s) s.onclick = () => download(baseName(d) + ".sarif", JSON.stringify(buildSarif(d), null, 2), "application/json");
     if (h) h.onclick = () => download(baseName(d) + ".html", buildHtmlReport(d), "text/html");
+    const pdf = $("#exPdf");
+    if (pdf) pdf.onclick = () => {
+      const w = window.open("", "_blank");
+      if (!w) { alert("Allow pop-ups to export PDF, or use ⬇ HTML then print to PDF."); return; }
+      w.document.open(); w.document.write(buildHtmlReport(d)); w.document.close();
+      w.onload = () => { w.focus(); w.print(); };
+      setTimeout(() => { try { w.focus(); w.print(); } catch (e) {} }, 600);
+    };
     const b = $("#exBurp"), t = $("#exTargets");
     if (b) b.onclick = () => download(baseName(d) + "_burp_scope.json", JSON.stringify(buildBurpScope(d), null, 2), "application/json");
     if (t) t.onclick = () => download(baseName(d) + "_targets.txt", buildTargets(d), "text/plain");
@@ -678,8 +1070,13 @@ ${(d.ipc && d.ipc.length) ? `<h2>Exported IPC (${d.ipc.length})</h2><table><tr><
 
   // wrap `backtick code` spans and preserve newlines within a step
   function fmtStep(s) {
-    let out = esc(s).replace(/`([^`]+)`/g, (_, c) => `<code>${c}</code>`);
-    out = out.replace(/\n/g, "<br>");
+    // a trailing "   — caption" (2+ spaces then a dash) explains, in plain words,
+    // what the command just before it does; render it as a muted note beneath.
+    let cap = "";
+    const m = s.match(/\s{2,}[—–-]\s+(.+)$/);
+    if (m) { cap = m[1]; s = s.slice(0, m.index); }
+    let out = esc(s).replace(/`([^`]+)`/g, (_, c) => `<code>${c}</code>`).replace(/\n/g, "<br>");
+    if (cap) out += `<div class="cap">↳ what it does: ${esc(cap)}</div>`;
     return out;
   }
 
@@ -862,11 +1259,19 @@ ${(d.ipc && d.ipc.length) ? `<h2>Exported IPC (${d.ipc.length})</h2><table><tr><
     const tierBadge = (t) => `<span class="ts-tier ts-${t.tier}">${t.tier}</span>`;
     let body = "";
     if (missing.length) {
+      const isCmd = s => /^(setx|winget|export|pip|brew|sudo|apt|choco|scoop)\b/.test((s || "").trim());
       body += `<div class="ts-list"><h4>Missing — install to improve accuracy</h4>` +
-        missing.map(t => `<div class="ts-row">
+        missing.map(t => {
+          const steps = (t.steps && t.steps.length) ? t.steps : (t.install ? [t.install] : []);
+          const stepsHtml = steps.length ? `<ol class="ts-steps">` + steps.map(s =>
+            isCmd(s)
+              ? `<li class="ts-cmd"><code>${esc(s)}</code><button class="mini ts-copy" data-cmd="${esc(s)}">copy</button></li>`
+              : `<li>${fmtStep(s)}</li>`).join("") + `</ol>` : "";
+          return `<div class="ts-row">
             <div class="ts-head">${tierBadge(t)} <strong>${esc(t.label)}</strong> <span class="ts-why">${esc(t.impact)}</span></div>
-            ${t.install ? `<div class="ts-install"><code>${esc(t.install)}</code><button class="mini ts-copy" data-cmd="${esc(t.install)}">copy</button></div>` : ""}
-          </div>`).join("") + `</div>`;
+            ${stepsHtml}
+          </div>`;
+        }).join("") + `</div>`;
     }
     if (present.length) {
       body += `<div class="ts-present">Present: ${present.map(t => `<span class="ts-ok">${esc(t.label)}</span>`).join(" ")}</div>`;

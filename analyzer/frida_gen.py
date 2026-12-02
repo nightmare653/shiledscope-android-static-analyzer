@@ -147,6 +147,31 @@ A["_ssl_universal"] = r"""
     });
     HV.setDefaultHostnameVerifier(AllowAll.$new());
   } catch (e) {}
+
+  // Conscrypt TrustManagerImpl — the ACTUAL chain check on modern Android; the
+  // single most effective pin bypass. Returning the chain unverified = trusted.
+  try {
+    var ArrayList = Java.use('java.util.ArrayList');
+    var TMImpl = Java.use('com.android.org.conscrypt.TrustManagerImpl');
+    if (TMImpl.checkTrustedRecursive) {
+      TMImpl.checkTrustedRecursive.overloads.forEach(function (ov) {
+        ov.implementation = function () { return ArrayList.$new(); };
+      });
+    }
+    if (TMImpl.verifyChain) {
+      TMImpl.verifyChain.overloads.forEach(function (ov) {
+        ov.implementation = function (certs) { return certs; };
+      });
+    }
+    console.log('[+] Conscrypt TrustManagerImpl neutralised');
+  } catch (e) {}
+
+  // OkHttp 4.x CertificatePinner (newer internal signature)
+  try {
+    var CP2 = Java.use('okhttp3.CertificatePinner');
+    CP2.check.overloads.forEach(function (ov) { ov.implementation = function () { return; }; });
+    console.log('[+] all okhttp3.CertificatePinner.check overloads stubbed');
+  } catch (e) {}
 """
 
 A["webview-sslerror"] = r"""
@@ -232,9 +257,16 @@ def _android_blocks(result):
     if "test-keys" in ids:
         blocks.append(A["test-keys"]); covered.append("test-keys")
 
-    ssl_ids = {"okhttp-pinner", "network-security-config", "trustkit-android",
-               "custom-trustmanager", "conscrypt-native-ssl"}
-    if ids & ssl_ids:
+    # Emit the universal TLS/pinning bypass for ANY detected pinning mechanism
+    # (not a hardcoded subset — that silently skipped hand-rolled pinning such as
+    # X509TrustManagerExtensions, custom SSLSocketFactory/HttpsURLConnection,
+    # Volley, Cronet and RN bridges, so the app was flagged as pinned but no
+    # bypass was generated). The universal block hooks SSLContext.init,
+    # Conscrypt TrustManagerImpl, OkHttp CertificatePinner and HostnameVerifier,
+    # which covers every Java-side mechanism. webview-sslerror has its own block.
+    ssl_mechs = result.get("ssl", {}).get("mechanisms", [])
+    ssl_ids = {m.get("id") for m in ssl_mechs}
+    if ssl_ids - {"webview-sslerror"}:
         blocks.append(A["_ssl_universal"]); covered.append("ssl-universal")
     if "webview-sslerror" in ids:
         blocks.append(A["webview-sslerror"]); covered.append("webview-ssl")
@@ -269,6 +301,11 @@ def generate(result):
         if "flutter" in fw_ids:
             warnings.append("Flutter detected — the Java SSL hooks below will NOT bypass Flutter's "
                             "BoringSSL pinning. Use reFlutter or a libflutter.so native hook instead.")
+        _ssl_ids = {m.get("id") for m in result.get("ssl", {}).get("mechanisms", [])}
+        if _ssl_ids and _ssl_ids <= {"cronet-pinning", "conscrypt-native-ssl"}:
+            warnings.append("Pinning appears to live in native code (Cronet / BoringSSL) — the Java "
+                            "hooks may not fully bypass it. Use a native SSL_CTX/SSL_get_verify_result "
+                            "hook or patch the .so.")
         if not blocks:
             return {"script": None, "command": None, "hooks": [],
                     "note": "No mechanism with an auto-hook was detected."}

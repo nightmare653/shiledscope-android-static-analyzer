@@ -350,6 +350,71 @@ _INSTALL = {
 }
 
 
+# Clear, numbered steps for the tools people get stuck on (env-var setup). Each
+# string is one step; the GUI/CLI shows them as a checklist with any `command`
+# ready to copy. Windows is spelled out because that's where most people trip.
+_INSTALL_STEPS = {
+    "jadx": {
+        "win": [
+            "Download `jadx-<version>.zip` from https://github.com/skylot/jadx/releases (under **Assets**).",
+            "Unzip it to a folder you'll keep, e.g. `C:\\tools\\jadx`.",
+            "Inside, the jar is at `C:\\tools\\jadx\\lib\\jadx-<version>-all.jar` — note that full path.",
+            "Tell ShieldScope where it is (use YOUR path), then CLOSE and reopen the app/terminal:",
+            "setx SHIELDSCOPE_JADX_JAR \"C:\\tools\\jadx\\lib\\jadx-1.5.2-all.jar\"",
+        ],
+        "linux": ["`sudo apt install jadx`, or download from github.com/skylot/jadx and "
+                  "`export SHIELDSCOPE_JADX_JAR=/path/to/jadx-*-all.jar`"],
+        "mac": ["`brew install jadx` (sets it up on PATH automatically)."],
+    },
+    "apktool": {
+        "win": [
+            "Download `apktool.jar` (latest) from https://bitbucket.org/iBotPeaches/apktool/downloads or apktool.org.",
+            "Save it somewhere you'll keep, e.g. `C:\\tools\\apktool\\apktool.jar`.",
+            "Point ShieldScope at that jar, then reopen the app/terminal:",
+            "setx SHIELDSCOPE_APKTOOL_JAR \"C:\\tools\\apktool\\apktool.jar\"",
+        ],
+        "linux": ["`sudo apt install apktool` — or download apktool.jar and "
+                  "`export SHIELDSCOPE_APKTOOL_JAR=/path/to/apktool.jar`"],
+        "mac": ["`brew install apktool`."],
+    },
+    "fallback": {
+        "win": [
+            "Download dex-tools: `dex-tools-v*.zip` from https://github.com/pxb1988/dex2jar/releases; unzip to e.g. `C:\\tools\\dex-tools`.",
+            "Download CFR: `cfr-*.jar` from https://github.com/leibnitz27/cfr/releases; save to e.g. `C:\\tools\\cfr.jar`.",
+            "Point ShieldScope at BOTH, then reopen the app/terminal:",
+            "setx SHIELDSCOPE_DEX2JAR \"C:\\tools\\dex-tools\"",
+            "setx SHIELDSCOPE_CFR_JAR \"C:\\tools\\cfr.jar\"",
+        ],
+        "linux": ["Download dex-tools + cfr.jar, then `export SHIELDSCOPE_DEX2JAR=/path/to/dex-tools` "
+                  "and `export SHIELDSCOPE_CFR_JAR=/path/to/cfr.jar`"],
+        "mac": ["Download dex-tools + cfr.jar, then set `SHIELDSCOPE_DEX2JAR` and `SHIELDSCOPE_CFR_JAR`."],
+    },
+    "ghidra": {
+        "win": [
+            "Download Ghidra from https://ghidra-sre.org and unzip to e.g. `C:\\tools\\ghidra`.",
+            "Point ShieldScope at that folder:",
+            "setx SHIELDSCOPE_GHIDRA \"C:\\tools\\ghidra\"",
+            "Ghidra is heavy, so it's OFF unless you enable it per run:",
+            "setx SHIELDSCOPE_ENABLE_GHIDRA 1   (then reopen the app)",
+        ],
+        "linux": ["Download Ghidra, `export SHIELDSCOPE_GHIDRA=/path/to/ghidra`, enable with "
+                  "`export SHIELDSCOPE_ENABLE_GHIDRA=1`"],
+        "mac": ["Download Ghidra, set `SHIELDSCOPE_GHIDRA`, enable with `SHIELDSCOPE_ENABLE_GHIDRA=1`."],
+    },
+    "native_symbols": {
+        "win": ["Install EITHER objdump (LLVM) or rizin — pick one, then reopen the terminal:",
+                "winget install LLVM.LLVM", "winget install rizinorg.rizin"],
+        "linux": ["`sudo apt install binutils` (objdump) — or — `sudo apt install rizin`"],
+        "mac": ["`brew install llvm` (objdump) — or — `brew install rizin`"],
+    },
+    "java": {
+        "win": ["Install Java 17+, then CLOSE and reopen the terminal so it's on PATH:",
+                "winget install EclipseAdoptium.Temurin.17.JDK"],
+        "linux": ["`sudo apt install openjdk-17-jre`"], "mac": ["`brew install temurin17`"],
+    },
+}
+
+
 def _current_os():
     if _IS_WIN:
         return "win"
@@ -373,6 +438,7 @@ def readiness():
         return {"key": key, "label": label, "purpose": purpose, "tier": tier,
                 "present": bool(present), "impact": impact,
                 "install": _INSTALL.get(key, {}).get(cur, ""),
+                "steps": _INSTALL_STEPS.get(key, {}).get(cur, []),
                 "install_all": _INSTALL.get(key, {})}
 
     rows = [

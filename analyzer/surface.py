@@ -15,6 +15,37 @@ _WS_RE = re.compile(rb"wss?://[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%\-]+")
 _IP_RE = re.compile(rb"\b(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)\b")
 _S3_RE = re.compile(rb"[A-Za-z0-9.\-]+\.s3[.\-][A-Za-z0-9.\-]*amazonaws\.com|s3://[A-Za-z0-9.\-/]+")
 _GS_RE = re.compile(rb"gs://[A-Za-z0-9.\-_/]+|[a-z0-9.\-]+\.appspot\.com|[a-z0-9.\-]+\.firebaseio\.com")
+_EMAIL_RE = re.compile(rb"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}")
+# emails that are library boilerplate / examples, not the app's own contacts
+_EMAIL_NOISE = ("example.com", "example.org", "domain.com", "email.com", "test.com",
+                "schemas.android.com", "android.com", "googlesource.com", "w3.org",
+                "apache.org", "sun.com", "openssl.org", "your-", "user@", "name@",
+                "foo@", "@2x", "@3x")
+# Real email domains: a ccTLD (2 letters) or one of these common gTLDs. This
+# throws out the obfuscation artifacts the greedy regex catches across smali
+# string pools — e.g. from_growablelist@0150898.filled, j.jnjt@k.tal — whose
+# "domain" is an all-digit label and/or a bogus TLD.
+_COMMON_TLDS = frozenset((
+    "com", "net", "org", "edu", "gov", "mil", "int", "io", "dev", "app", "co",
+    "me", "ai", "info", "biz", "name", "mobi", "xyz", "online", "site", "tech",
+    "store", "cloud", "email", "live", "page", "link", "pro"))
+
+
+def _plausible_email(v):
+    """Reject strings that are shaped like an email but are decompiler noise."""
+    if v.count("@") != 1:
+        return False
+    local, host = v.rsplit("@", 1)
+    if not local or "." not in host:
+        return False
+    labels = host.split(".")
+    first, tld = labels[0], labels[-1].lower()
+    if not any(c.isalpha() for c in first):        # all-digit host label = junk
+        return False
+    if not (len(tld) == 2 and tld.isalpha()) and tld not in _COMMON_TLDS:
+        return False
+    return True
+_FILE_EXT = ("png", "jpg", "jpeg", "gif", "webp", "svg", "xml", "json", "js", "css", "so", "ttf", "woff")
 
 # hosts that are almost always schema/boilerplate noise, not real endpoints
 _NOISE = ("schemas.android.com", "www.w3.org", "xmlpull.org", "apache.org",
@@ -34,6 +65,17 @@ def scan(data, out):
             if any(n in v for n in _NOISE):
                 continue
             out[key].add(v[:200])
+    emails = out.setdefault("emails", set())
+    if len(emails) < 200:
+        for m in _EMAIL_RE.finditer(data):
+            v = m.group(0).decode("utf-8", "replace").lower()
+            if any(n in v for n in _EMAIL_NOISE) or v.rsplit(".", 1)[-1] in _FILE_EXT:
+                continue
+            if not _plausible_email(v):
+                continue
+            emails.add(v[:120])
+            if len(emails) >= 200:
+                break
     ips = out.setdefault("ips", set())
     if len(ips) < _MAX:
         for m in _IP_RE.finditer(data):
@@ -52,10 +94,11 @@ def finalize(out):
     urls = clean("urls")
     # split obvious API-ish hosts to the top
     return {"urls": urls[:_MAX], "buckets": clean("buckets")[:100],
-            "ips": clean("ips")[:150],
+            "ips": clean("ips")[:150], "emails": clean("emails")[:200],
             "counts": {"urls": len(out.get("urls", set())),
                        "buckets": len(out.get("buckets", set())),
-                       "ips": len(out.get("ips", set()))}}
+                       "ips": len(out.get("ips", set())),
+                       "emails": len(out.get("emails", set()))}}
 
 
 # ---------------------------------------------------------------------------

@@ -166,6 +166,12 @@ def _scan_text(text, rel, add, entropy_ok=False, entropy_strict=False):
             if not val:
                 continue
             val = val.strip()
+            if rid == "jwt":
+                # a JWT often runs past the scan window — re-match from its start
+                # against the FULL text so the whole token is captured & decodable.
+                full = R.COMPILED[rid].match(text, ws + m.start())
+                if full:
+                    val = full.group(0).strip()
             if rid == "private-key-block":
                 end = text.find("-----END", ws + m.start())
                 body = text[ws + m.start():end] if end != -1 else window

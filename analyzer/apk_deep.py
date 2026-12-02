@@ -27,6 +27,22 @@ from . import storage as storage_mod
 from . import signing as signing_mod
 from . import manifest_checks
 from . import manifest_fallback
+from . import privacy as privacy_mod
+from . import domains as domains_mod
+from . import permissions as permissions_mod
+
+
+def _safe(notes, label, fn, default):
+    """Run an OPTIONAL enrichment step. If it throws, record a note and return
+    `default` so the core result (root/SSL/secrets/meta) still comes back instead
+    of the whole analysis failing on one section's edge case."""
+    try:
+        return fn()
+    except Exception as e:
+        import traceback
+        traceback.print_exc()
+        notes.append("%s analysis was skipped (%s: %s)." % (label, type(e).__name__, e))
+        return default
 
 
 def _raw_code_scan(up):
@@ -126,14 +142,22 @@ def analyze(apk_path, workdir):
     det = detect_mod.analyze(up, workers=workers, target_sdk=(meta or {}).get("target_sdk"),
                              package=pkg)
 
-    # exhaustive secrets
+    # exhaustive secrets (core)
     raw_hits, scanned = deepscan.scan(up, workers=workers)
     secret_findings = deepscan.build_findings(raw_hits)
 
-    # surface / storage / weak-crypto / bundled dbs over raw code
-    surface_acc, storage_presence, crypto_raw, dbs = _raw_code_scan(up)
+    # Everything below is OPTIONAL enrichment: a failure in any one section is
+    # downgraded to a note so the core result still returns.
+    soft_notes = []
 
-    sign_meta, sign_findings = signing_mod.analyze(a, (meta or {}).get("min_sdk"))
+    # surface / storage / weak-crypto / bundled dbs over raw code
+    surface_acc, storage_presence, crypto_raw, dbs = _safe(
+        soft_notes, "Raw-code (surface/storage/crypto)", lambda: _raw_code_scan(up),
+        ({}, {}, [], []))
+
+    sign_meta, sign_findings = _safe(
+        soft_notes, "Signing", lambda: signing_mod.analyze(a, (meta or {}).get("min_sdk")),
+        ({}, []))
 
     if manifest_fallback_used:
         det.setdefault("notes", []).append(
@@ -141,26 +165,65 @@ def analyze(apk_path, workdir):
             "manifest/config/IPC findings were recovered from apktool's decoded manifest. "
             "Signing-certificate checks are unavailable for this run.")
 
-    api = apiscan.harvest(up)
+    api = _safe(soft_notes, "API/endpoint harvest", lambda: apiscan.harvest(up), {})
+
+    # privacy: third-party trackers (package-namespace scan) + permission->data map
+    perms = []
+    for src in (a, a_manifest):
+        if src is not None and hasattr(src, "get_permissions"):
+            try:
+                perms = list(src.get_permissions() or [])
+                if perms:
+                    break
+            except Exception:
+                pass
+    privacy_block, privacy_findings = _safe(
+        soft_notes, "Privacy/trackers", lambda: privacy_mod.analyze(up, perms), ({}, []))
+    perm_block, perm_findings = _safe(
+        soft_notes, "Permissions", lambda: permissions_mod.analyze(perms), ({}, []))
+
+    # domain intelligence (offline classification of every harvested host)
+    surface_final = _safe(soft_notes, "Attack-surface finalize",
+                          lambda: surface_mod.finalize(surface_acc), {})
+    domain_block, domain_findings = _safe(
+        soft_notes, "Domain intelligence", lambda: domains_mod.analyze(surface_final, api), ({}, []))
+
+    # each finding-builder is optional too — one bad builder must not drop the rest
     extra = (det.get("vulns", [])
              + det.get("auth", [])
              + det.get("misc", [])
-             + _firebase_misconfig(api, secret_findings)
+             + _safe(soft_notes, "Firebase misconfig",
+                     lambda: _firebase_misconfig(api, secret_findings), [])
              + sign_findings
              + secret_findings
-             + masvs.build_crypto_findings(crypto_raw)
-             + masvs.android_config(a_manifest, pkg)
-             + manifest_checks.analyze(a_manifest, pkg)
-             + storage_mod.build_code_findings(storage_presence)
-             + dbs)
+             + _safe(soft_notes, "Crypto findings",
+                     lambda: masvs.build_crypto_findings(crypto_raw), [])
+             + _safe(soft_notes, "Android config checks",
+                     lambda: masvs.android_config(a_manifest, pkg), [])
+             + _safe(soft_notes, "Manifest checks",
+                     lambda: manifest_checks.analyze(a_manifest, pkg), [])
+             + _safe(soft_notes, "Storage code findings",
+                     lambda: storage_mod.build_code_findings(storage_presence), [])
+             + dbs
+             + privacy_findings
+             + domain_findings
+             + perm_findings)
+
+    ipc = _safe(soft_notes, "IPC/exported-components",
+                lambda: surface_mod.ipc(a_manifest, pkg), [])
+    if soft_notes:
+        det.setdefault("notes", []).extend(soft_notes)
 
     return {
         "platform": "android",
         "meta": meta,
+        "privacy": privacy_block,
+        "permissions": perm_block,
+        "domains": domain_block,
         "signing": sign_meta,
         "api": api,
-        "surface": surface_mod.finalize(surface_acc),
-        "ipc": surface_mod.ipc(a_manifest, pkg),
+        "surface": surface_final,
+        "ipc": ipc,
         "frameworks": det["frameworks"],
         "language": det.get("language"),
         "extra": extra,

@@ -12,7 +12,7 @@ import os
 import tempfile
 import traceback
 
-from flask import Flask, request, jsonify, render_template
+from flask import Flask, request, jsonify, render_template, send_file
 from flask_cors import CORS
 from werkzeug.utils import secure_filename
 
@@ -36,6 +36,22 @@ _default_origins = ["http://127.0.0.1:5000", "http://localhost:5000"]
 _cors_origins = [o.strip() for o in
                  os.environ.get("SHIELDSCOPE_CORS_ORIGINS", "").split(",") if o.strip()]     or _default_origins
 CORS(app, resources={r"/api/*": {"origins": _cors_origins}})
+
+# Optional shared-secret for the API (off by default — local use is unaffected).
+# When SHIELDSCOPE_API_TOKEN is set, every /api/* call except /api/health must
+# send a matching `X-API-Key` header. Use this when exposing the service to CI or
+# a shared host so a drive-by page can't drive the analyzer.
+_API_TOKEN = os.environ.get("SHIELDSCOPE_API_TOKEN")
+
+
+@app.before_request
+def _require_api_token():
+    if not _API_TOKEN:
+        return None
+    if request.path.startswith("/api/") and request.path != "/api/health":
+        if request.headers.get("X-API-Key") != _API_TOKEN:
+            return jsonify({"ok": False, "error": "unauthorized — set the X-API-Key header"}), 401
+    return None
 
 
 @app.route("/")
@@ -67,6 +83,74 @@ def api_analyze():
             os.remove(tmp_path)
         except OSError:
             pass
+
+
+@app.route("/api/dynamic/devices")
+def api_dynamic_devices():
+    from analyzer import dynamic
+    return jsonify({"ok": True, "devices": dynamic.adb_devices()})
+
+
+@app.route("/api/dynamic/files", methods=["POST"])
+def api_dynamic_files():
+    from analyzer import dynamic
+    body = request.get_json(force=True, silent=True) or {}
+    package = (body.get("package") or "").strip()
+    if not package:
+        return jsonify({"ok": False, "error": "package is required"}), 400
+    serial = (body.get("serial") or "").strip() or None
+    try:
+        r = dynamic.inspect_data(serial, package)
+        return jsonify(r), (200 if r.get("ok") else 422)
+    except Exception as e:
+        traceback.print_exc()
+        return jsonify({"ok": False, "error": "Data inspection failed: %s" % e}), 500
+
+
+@app.route("/api/dynamic/pull", methods=["POST"])
+def api_dynamic_pull():
+    """Tar /data/data/<pkg> off the device and stream it to the browser as a download."""
+    from analyzer import dynamic
+    body = request.get_json(force=True, silent=True) or {}
+    package = (body.get("package") or "").strip()
+    if not package:
+        return jsonify({"ok": False, "error": "package is required"}), 400
+    serial = (body.get("serial") or "").strip() or None
+    dest = tempfile.mkdtemp(prefix="ss_pull_")
+    try:
+        r = dynamic.pull_data(serial, package, dest)
+    except Exception as e:
+        traceback.print_exc()
+        return jsonify({"ok": False, "error": "Pull failed: %s" % e}), 500
+    if not r.get("ok"):
+        return jsonify(r), 422
+    return send_file(r["tar"], as_attachment=True,
+                     download_name="%s_data.tar" % package,
+                     mimetype="application/x-tar")
+
+
+@app.route("/api/dynamic/capture", methods=["POST"])
+def api_dynamic_capture():
+    from analyzer import dynamic
+    body = request.get_json(force=True, silent=True) or {}
+    package = (body.get("package") or "").strip()
+    if not package:
+        return jsonify({"ok": False, "error": "package is required"}), 400
+    serial = (body.get("serial") or "").strip() or None
+    try:
+        duration = int(body.get("duration", 30))
+    except (TypeError, ValueError):
+        duration = 30
+    duration = max(3, min(duration, 180))
+    try:
+        r = dynamic.run(serial, package, duration=duration,
+                        clear=bool(body.get("clear", True)),
+                        relaunch=bool(body.get("relaunch", False)),
+                        static_result=body.get("static") or None)
+        return jsonify(r), (200 if r.get("ok") else 422)
+    except Exception as e:
+        traceback.print_exc()
+        return jsonify({"ok": False, "error": "Dynamic capture failed: %s" % e}), 500
 
 
 @app.route("/api/health")
