@@ -4,6 +4,7 @@
         analyzeBtn = $("#analyze"), filenameEl = $("#filename"),
         statusEl = $("#status"), resultsEl = $("#results");
   let chosen = null;
+  let readyInfo = null;   // last /api/tools readiness report, for post-scan reliability warnings
 
   // ---- file selection ----
   browse.addEventListener("click", (e) => { e.preventDefault(); fileInput.click(); });
@@ -47,6 +48,31 @@
   function showStatus(html, isErr) {
     statusEl.className = "status" + (isErr ? " err" : "");
     statusEl.innerHTML = html;
+  }
+
+  // A scan can come back empty simply because the decompile tooling is missing —
+  // that's a false negative, not a clean app. If the last readiness check flagged
+  // missing tools, say so loudly in the results so an empty Protection tab (with a
+  // deceptively high score) isn't mistaken for "no protections present".
+  function scanReliabilityWarning(d) {
+    if (!readyInfo || readyInfo.level === "ready") return "";
+    const miss = (readyInfo.missing_required || []).concat(readyInfo.missing_recommended || []);
+    const names = (readyInfo.tools || []).filter(t => miss.indexOf(t.key) !== -1)
+                    .map(t => t.label);
+    const list = names.length ? ` (${esc(names.join(", "))})` : "";
+    if (readyInfo.level === "insufficient") {
+      return `<div class="scanwarn sw-bad">⛔ <strong>Detection is unreliable on this machine.</strong>
+        Required tooling is missing${list}, so this app could not be fully decompiled —
+        root/SSL and other findings may be <b>false negatives</b>. An empty result does
+        <u>not</u> mean the app is unprotected. Fix setup via the banner at the top, then re-scan.</div>`;
+    }
+    // partial: only alarm when the headline detections came back empty
+    if (!d.root.implemented && !d.ssl.implemented) {
+      return `<div class="scanwarn sw-warn">⚠️ <strong>No root/SSL detected — but this may be a false negative.</strong>
+        Recommended tooling is missing${list}, which thins code coverage. Treat “no detection”
+        as <b>inconclusive</b>, not “clean”, and confirm at runtime in the Dynamic tab.</div>`;
+    }
+    return "";
   }
 
   // ---- rendering ----
@@ -167,7 +193,7 @@
     const panes = `<div class="tabpanes">` + tabs.map((t,i) =>
       `<div class="tabpane ${i===0?"":"hidden"}" data-pane="${t.id}">${t.html}</div>`).join("") + `</div>`;
 
-    resultsEl.innerHTML = toolbar + tabbar + panes +
+    resultsEl.innerHTML = toolbar + scanReliabilityWarning(d) + tabbar + panes +
       `<p class="disclaimer">⚠️ Static analysis infers from bytes/strings and can miss obfuscated or server-side checks. Confirm dynamically. Authorized testing only.</p>`;
 
     wireTabs(resultsEl);
@@ -1249,6 +1275,7 @@ ${(d.ipc && d.ipc.length) ? `<h2>Exported IPC (${d.ipc.length})</h2><table><tr><
       rs = await (await fetch("/api/tools")).json();
     } catch (e) { return; }
     if (!rs || !rs.level) return;
+    readyInfo = rs;
     renderToolStatus(el, rs);
   }
 
