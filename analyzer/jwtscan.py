@@ -63,10 +63,20 @@ def decode_jwt(token):
         issues.append("No 'exp' claim - the token may never expire.")
 
     present = sorted(k for k in payload.keys() if k.lower() in _SENSITIVE_CLAIMS)
-    # keep the claims small/safe for display
-    claims = {k: payload[k] for k in list(payload.keys())[:20]}
+
+    # Human-readable time fields alongside the raw epoch values.
+    def _ts(v):
+        try:
+            return time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime(int(v)))
+        except (ValueError, TypeError, OverflowError):
+            return None
+    times = {k: _ts(payload[k]) for k in ("exp", "iat", "nbf") if isinstance(payload.get(k), (int, float))}
+
     return {
         "alg": alg, "typ": header.get("typ"), "kid": header.get("kid"),
-        "claims": claims, "sensitive_claims": present,
+        "header": header,            # FULL decoded header (alg, typ, kid, x5t, …)
+        "claims": payload,           # FULL decoded payload — every claim, untruncated
+        "sensitive_claims": present,
         "expired": expired, "issues": issues,
+        "times": times,
     }

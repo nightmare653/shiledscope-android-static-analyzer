@@ -452,6 +452,44 @@ Point the integration tests at your own APKs with `SHIELDSCOPE_TEST_APKS=/path/t
 
 ---
 
+## REST API (for CI / automation)
+
+The web server exposes a small JSON API (same engine as the CLI). CORS is
+restricted to the local UI origin; set extra origins with `SHIELDSCOPE_CORS_ORIGINS`.
+
+| Method & path | Body / params | Returns |
+|---|---|---|
+| `POST /api/analyze` | multipart `file=<apk/ipa/...>` | the full result JSON (same as `--json`) |
+| `GET /api/health` | — | `{ok, service}` (never auth-gated) |
+| `GET /api/tools` | — | tool-readiness report |
+| `GET /api/dynamic/devices` | — | `{ok, devices:[{serial,state}]}` |
+| `POST /api/dynamic/capture` | `{package, serial?, duration?, relaunch?, static?}` | runtime findings + static↔dynamic correlation |
+
+**Hardening — optional API token.** Set `SHIELDSCOPE_API_TOKEN=<secret>` and every
+`/api/*` call except `/api/health` must send a matching `X-API-Key` header
+(a 401 otherwise). Off by default so local use is unaffected; turn it on whenever
+the service is reachable by anything other than you. Request bodies are capped at
+`MAX_MB` (default 600). Example:
+
+```bash
+curl -s -H "X-API-Key: $SHIELDSCOPE_API_TOKEN" -F file=@app.apk \
+     http://127.0.0.1:5000/api/analyze | jq .score
+```
+
+## What's new
+
+Beyond static root/pinning detection, recent additions (all offline unless noted):
+
+- **Privacy** — Exodus-style third-party **tracker** detection + a permission→data map (Privacy tab).
+- **Permissions** — per-permission **abuse mapping** (capability + how it's abused) in the Recon tab.
+- **Domain intelligence** — classifies every harvested host (cloud/CDN, internal, dynamic-DNS, suspicious TLD, cleartext); flags internal-host disclosure. Opt-in DNS/GeoIP with `--resolve-hosts` (+ `SHIELDSCOPE_GEOIP_DB`).
+- **Recon tab** — emails, permissions, trackers, Firebase endpoints and hosts in one view.
+- **Firebase open-DB probe** — `--probe-firebase` (opt-in, network): `GET /.json` to confirm public read.
+- **Threat intel** — `--threat-intel` (opt-in): VirusTotal hash lookup (`SHIELDSCOPE_VT_APIKEY`, no upload) + YARA scan (`SHIELDSCOPE_YARA_RULES`, needs `yara-python`).
+- **Dynamic analysis** — capture runtime behaviour from a device and **correlate it to the static findings**: `--dynamic -p <pkg> [--correlate static.json]`, `--list-devices` (Dynamic tab / `/api/dynamic/*`).
+- **Scan diff** — `--diff old.json new.json` with `--fail-on-new <sev>` as a CI regression gate.
+- **PDF export** — one-click PDF of the HTML report (Export bar).
+
 ## Limitations
 
 Static analysis infers from bytes/strings: it can **miss** heavily obfuscated,

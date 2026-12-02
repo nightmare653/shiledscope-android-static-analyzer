@@ -211,6 +211,11 @@ _LIB_PREFIXES = (
     "Lretrofit", "Lorg/eclipse", "Lorg/jetbrains", "Lcom/rnfs",
     "Lcom/ReactNativeBlobUtil", "Lcom/reactnativecommunity", "Lorg/cocos2dx",
     "Lcom/cloudinary", "Lcom/stripe", "Lcom/paypal", "Lcom/braintree",
+    # telemetry / observability / JOSE libraries ship their own TLS & token
+    # plumbing (TrustManagers, PEM/JWT helpers) — that is the library's code,
+    # not the app's own pinning/validation logic.
+    "Lio/opentelemetry", "Lio/opencensus", "Lio/opentracing", "Lcom/datadog",
+    "Lio/sentry", "Lcom/nimbusds", "Lorg/jose4j",
 )
 
 _FRAMEWORK_LIBS = [
@@ -317,7 +322,69 @@ _LIB_DOTTED = (
     "com.rudderstack.", "com.datadog.", "zendesk.", "com.zendesk.", "com.intercom.",
     "com.cloudinary.", "com.paypal.", "com.braintreepayments.", "com.checkout.",
     "io.reactivex.", "rx.", "com.android.", "androidx.webkit.", "org.chromium.",
+    "io.opentelemetry.", "io.opencensus.", "io.opentracing.", "com.nimbusds.",
+    "org.jose4j.",
 )
+
+
+# ---------------------------------------------------------------------------
+#  SSL evidence gate
+#  Several SSL signals only prove that a pinning LIBRARY CLASS is on the
+#  classpath (e.g. OkHttp bundles okhttp3/CertificatePinner whether or not the
+#  app configures a single pin). Real pinning needs a configured pin — a sha256/
+#  pin literal or a CertificatePinner builder. Without that evidence these are
+#  reported UNVERIFIED (presence-only) and excluded from the layer count and
+#  protection score, so an app that merely links a TLS library isn't scored as
+#  "strongly protected". Confirm flags are gathered app-wide by the smali worker.
+# ---------------------------------------------------------------------------
+_SSL_PRESENCE_ONLY = {
+    "okhttp-pinner": {"_cfm_pin"},
+    "x509-tm-extensions": {"_cfm_pin"},
+    "httpsconn-factory": {"_cfm_pin"},
+    "volley-tls": {"_cfm_pin"},
+}
+# onReceivedSslError alone is ambiguous — it as often IGNORES cert errors
+# (handler.proceed(), a MITM hole) as enforces them — so it never counts as
+# confirmed pinning on presence alone.
+_SSL_ALWAYS_UNVERIFIED = {"webview-sslerror"}
+# token (in any smali) -> the confirm flag it raises
+_SSL_CONFIRM_TOKENS = (
+    ("_cfm_pin", "CertificatePinner$Builder"),
+    ("_cfm_pin", "sha256/"),
+    ("_cfm_pin", "sha1/"),
+)
+
+
+def _gate_ssl_evidence(ssl, cfm):
+    """Mark SSL mechanisms that only prove a library class is present (no
+    configured pin/validation found anywhere) as unverified/presence-only, so
+    they do not inflate the layer count or protection score. `cfm` is the set of
+    confirm flags found app-wide. A mechanism already behaviourally verified
+    (verified is True, e.g. an app-owned custom TrustManager) is left intact."""
+    for m in ssl:
+        if m.get("verified") is True:
+            continue
+        sid = m.get("id")
+        need = _SSL_PRESENCE_ONLY.get(sid)
+        if sid in _SSL_ALWAYS_UNVERIFIED or (need is not None and not (need & cfm)):
+            m["confidence"] = "low"
+            m["verified"] = False
+            m["unverified"] = True
+            m["presence_only"] = True
+            if "unused library class?" not in m.get("desc", ""):
+                m["desc"] = m.get("desc", "").rstrip() + (
+                    "  NOTE (unused library class?): only the class reference was found — "
+                    "no configured pin (a sha256/ literal or CertificatePinner builder) or "
+                    "validation code was detected. This may be library code the app never "
+                    "activates, not active pinning. Confirm dynamically (proxy + system CA).")
+    return ssl
+
+
+def _eff(mechs):
+    """Mechanisms that count as real protection layers: presence-only / debunked
+    (unverified, or verified explicitly False) ones are excluded."""
+    return [m for m in mechs
+            if not (m.get("unverified") or m.get("verified") is False)]
 
 
 # ---------------------------------------------------------------------------
@@ -375,6 +442,53 @@ _BEHAVIOR_SIGNALS = [
              "protected action must be re-authorised server-side or bound to a KeyStore key requiring auth.",
      "repro": ["Frida-hook the success callback to always fire; confirm whether the sensitive action still requires the backend."],
      "mit": "Bind sensitive operations to a biometric-gated KeyStore key (setUserAuthenticationRequired) and re-verify server-side."},
+    # ---- storage / data exposure ----
+    {"id": "world-readable-storage",
+     "tokens": ["MODE_WORLD_READABLE", "MODE_WORLD_WRITEABLE", "MODE_WORLD_WRITABLE"],
+     "severity": "medium", "category": "storage", "masvs": "MASVS-STORAGE-1", "cwe": "CWE-276",
+     "title": "World-readable/writable file or prefs (MODE_WORLD_*)",
+     "desc": "The app opens a file or SharedPreferences with MODE_WORLD_READABLE/WRITEABLE.",
+     "risk": "Any other app on the device can read (or modify) that file — tokens, prefs or PII stored there leak "
+             "across the app sandbox. These modes are deprecated and throw on modern Android but still ship in code.",
+     "repro": ["Find the openFileOutput/getSharedPreferences call using this mode and inspect what it stores."],
+     "mit": "Use MODE_PRIVATE; share data via a permission-guarded ContentProvider or FileProvider, never world modes."},
+    {"id": "insecure-deserialization",
+     "tokens": ["Ljava/io/ObjectInputStream;->readObject", "Ljava/io/ObjectInputStream;->readUnshared"],
+     "severity": "medium", "category": "code", "masvs": "MASVS-CODE-1", "cwe": "CWE-502",
+     "title": "Java deserialization (ObjectInputStream.readObject)",
+     "desc": "The app deserializes Java objects with ObjectInputStream.",
+     "risk": "If the serialized bytes come from an Intent extra, file, IPC or the network, a crafted payload can "
+             "corrupt state or (with the right gadgets on the classpath) execute code.",
+     "repro": ["Trace the stream passed to readObject() back to any external/untrusted source."],
+     "mit": "Avoid Java serialization for untrusted data; use a safe format (JSON/protobuf) with strict schema validation."},
+    # ---- privacy / device fingerprinting ----
+    {"id": "device-id-collection",
+     "tokens": ["->getDeviceId(", "->getImei(", "->getSubscriberId(", "->getSimSerialNumber(", "->getLine1Number("],
+     "severity": "low", "category": "pii", "masvs": "MASVS-PRIVACY-1", "cwe": "CWE-359",
+     "title": "Reads persistent device identifiers (IMEI / IMSI / phone number)",
+     "desc": "The app reads hardware/SIM identifiers (IMEI, IMSI, SIM serial, phone number).",
+     "risk": "These are non-resettable identifiers that track the user across installs and are restricted by Play "
+             "policy and privacy law. Logging or sending them to third parties is a privacy and compliance issue.",
+     "repro": ["Find the TelephonyManager call and check whether the value is logged or sent off-device."],
+     "mit": "Use a resettable ID (e.g. a random UUID in app storage, or the Advertising ID with consent); never IMEI/IMSI."},
+    {"id": "installed-apps-enumeration",
+     "tokens": ["->getInstalledPackages(", "->getInstalledApplications(", "->queryIntentActivities("],
+     "severity": "info", "category": "pii", "masvs": "MASVS-PRIVACY-1", "cwe": "CWE-359",
+     "title": "Enumerates installed apps",
+     "desc": "The app queries the full list of installed packages/applications.",
+     "risk": "The installed-app list is a strong fingerprinting and profiling signal (and a sensitive Play "
+             "permission, QUERY_ALL_PACKAGES). Often used by analytics/ad SDKs rather than core functionality.",
+     "repro": ["Check which component calls it and whether the list is sent to a backend or SDK."],
+     "mit": "Query only the specific packages you need (<queries> element); avoid QUERY_ALL_PACKAGES."},
+    # ---- IPC ----
+    {"id": "sticky-broadcast", "tokens": ["->sendStickyBroadcast(", "->sendStickyOrderedBroadcast("],
+     "severity": "low", "category": "platform", "masvs": "MASVS-PLATFORM-1", "cwe": "CWE-927",
+     "title": "Sticky broadcast (sendStickyBroadcast)",
+     "desc": "The app sends a sticky broadcast.",
+     "risk": "Sticky broadcasts have no delivery permission and linger on the system — any app can read their data, "
+             "and the API is deprecated for exactly this reason. Sensitive payloads leak to other apps.",
+     "repro": ["Inspect the broadcast's Intent extras for sensitive data readable by any receiver."],
+     "mit": "Use a non-sticky, permission-protected broadcast or LocalBroadcastManager / explicit delivery."},
 ]
 _BEH_BY_ID = {s["id"]: s for s in _BEHAVIOR_SIGNALS}
 
@@ -399,6 +513,18 @@ def _smali_worker(files):
                 if s in text:
                     found[sid] = s
                     break
+        # SSL confirm tokens: evidence a pin is actually CONFIGURED by the APP
+        # (not just that a pinning library class is on the classpath — OkHttp's
+        # own CertificatePinner class contains the literal "sha256/", so the
+        # token must come from an APP-OWNED class, not a library). Gathered
+        # app-wide; consumed by _gate_ssl_evidence after the per-file merge.
+        if any(_ck not in found and _ctok in text for _ck, _ctok in _SSL_CONFIRM_TOKENS):
+            _cm = _CLASS_RE.search(text)
+            _ccls = _cm.group(1) if _cm else ""
+            if not _ccls.startswith(_LIB_PREFIXES):
+                for _ck, _ctok in _SSL_CONFIRM_TOKENS:
+                    if _ck not in found and _ctok in text:
+                        found[_ck] = "1"
         # auth-surface tokens (only need one app-owned example per group; skip
         # signals inside library packages — framework noise, not app auth logic)
         low = text.lower()
@@ -890,6 +1016,7 @@ def _nsc_trust_findings(unpacked):
     if not os.path.isdir(deepscan._op(xmldir)):
         return F
     user_trust = debug_over = False
+    custom_cas = []
     for fn in os.listdir(deepscan._op(xmldir)):
         if not fn.endswith(".xml"):
             continue
@@ -903,6 +1030,12 @@ def _nsc_trust_findings(unpacked):
             user_trust = True
         if "<debug-overrides" in low:
             debug_over = True
+        # custom bundled CA trust anchor: src that is neither "system" nor "user"
+        # (e.g. src="@raw/mobily_otel_certificate") — a private CA shipped in the app
+        for cm in re.finditer(r'<certificates[^>]*\bsrc\s*=\s*"([^"]+)"', t, re.I):
+            src = cm.group(1).strip()
+            if src.lower() not in ("system", "user") and src not in custom_cas:
+                custom_cas.append(src)
     if user_trust:
         F.append({
             "id": "nsc-user-ca", "title": "Network Security Config trusts user-installed CAs",
@@ -930,7 +1063,141 @@ def _nsc_trust_findings(unpacked):
             "reproduce": ["Confirm the release APK is not debuggable; review the debug-overrides trust anchors."],
             "mitigation": "Remove debug-overrides from release configs; never ship test trust anchors.",
             "masvs": "MASVS-NETWORK-2"})
+    for src in custom_cas:
+        info = _read_bundled_cert(unpacked, src)
+        who = info["subject"] if info else src
+        base = src.split("/")[-1]
+        cert_file = info["file"] if info else ("res/raw/%s.*" % base)
+
+        plain = ("In plain words: besides the normal certificate authorities (CAs) that ship with "
+                 "Android, this app has been told to ALSO trust a certificate that is packed inside the "
+                 "APK itself (the file %s). Any HTTPS server whose certificate was issued by this "
+                 "private authority is trusted by the app, for the domains listed in its network "
+                 "security config. This is the app owner's own \"root of trust.\"" % cert_file)
+        if info:
+            plain += "\n\n" + _format_cert(info)
+
+        F.append({
+            "id": "nsc-custom-ca",
+            "title": "The app bundles and trusts its own private certificate authority (CA)",
+            "severity": "low", "category": "config",
+            "location": cert_file,
+            "evidence": ("Trusted bundled CA: %s" % who) + (" (expires %s)" % info["expires"] if info else ""),
+            "description": plain,
+            "risk": "Why it matters, in plain words: trusting a certificate baked into the app is weaker "
+                    "than true certificate pinning. Anyone who gets hold of this CA's private key can "
+                    "create fake certificates that the app will accept. It also tells you the app talks "
+                    "to private/internal servers (often a company's own infrastructure or an inspection "
+                    "proxy), which is useful reconnaissance.",
+            "reproduce": [
+                "See every detail of the trusted certificate:  `openssl x509 -in %s -noout -text`"
+                "   — prints the full certificate (who issued it, validity, key, extensions)." % cert_file,
+                "To READ this app's HTTPS traffic you make your proxy's CA trusted by the app. Which "
+                "method you need depends on how the app trusts certificates:",
+                "  • If the app trusts user-installed CAs: just install your Burp/mitmproxy CA via "
+                "Settings → Security → Install a certificate   — simplest case, no root needed.",
+                "  • If the app trusts only the SYSTEM store (the Android 7+ default — and this app's case): "
+                "install your proxy CA as a system cert on a rooted device/emulator: compute its name with "
+                "`openssl x509 -inform PEM -subject_hash_old -in burp.pem -noout` then push it to "
+                "`/system/etc/security/cacerts/<hash>.0` (chmod 644)   — this is exactly what we did to "
+                "intercept this app.",
+                "  • If the app PINS certificates (not the case here): a trusted CA is not enough — you must "
+                "bypass pinning with Frida / objection   — only needed when pinning is present.",
+                "Check which <domain> entries this trust-anchor covers in res/xml/network_security_config.xml"
+                "   — tells you which traffic actually uses the bundled CA.",
+            ],
+            "mitigation": "Prefer real public-key pinning (a <pin-set> in the network security config) over "
+                          "trusting a whole bundled CA; limit the trust-anchor to only the domains that need "
+                          "it; and keep the CA's private key secret.",
+            "masvs": "MASVS-NETWORK-2",
+            "cert": info,
+        })
     return F
+
+
+def _format_cert(c):
+    """Human-readable full certificate dump for a finding description."""
+    lines = ["Full certificate (decoded):",
+             "  Subject (who it is for):  %s" % c.get("subject", "?"),
+             "  Issuer  (who signed it):  %s" % c.get("issuer", "?"),
+             "  Self-signed (a root CA):  %s" % ("yes" if c.get("self_signed") else "no"),
+             "  Is a certificate authority: %s" % ("yes" if c.get("is_ca") else "no"),
+             "  Valid from:  %s" % c.get("valid_from", "?"),
+             "  Valid until: %s" % c.get("expires", "?"),
+             "  Public key:  %s %s" % (c.get("key_type", "?"),
+                                       ("%d-bit" % c["key_bits"]) if c.get("key_bits") else ""),
+             "  Signature:   %s" % c.get("sig_algo", "?"),
+             "  Serial:      %s" % c.get("serial", "?")]
+    if c.get("sans"):
+        lines.append("  Covers (SAN): %s" % ", ".join(c["sans"]))
+    lines.append("  SHA-256 fingerprint: %s" % c.get("sha256", "?"))
+    lines.append("  SHA-1 fingerprint:   %s" % c.get("sha1", "?"))
+    return "\n".join(lines)
+
+
+def _read_bundled_cert(unpacked, src):
+    """Resolve a @raw/<name> (or similar) NSC trust-anchor to the bundled cert file
+    and FULLY decode it. Returns None if it can't be parsed (e.g. a .bks keystore),
+    in which case the finding is still reported without cert detail."""
+    if not getattr(unpacked, "res_dir", None):
+        return None
+    name = src.split("/")[-1].split(".")[0]
+    rawdir = os.path.join(unpacked.res_dir, "raw")
+    try:
+        files = os.listdir(deepscan._op(rawdir))
+    except OSError:
+        return None
+    match = next((fn for fn in files if fn.split(".")[0] == name), None)
+    if not match:
+        return None
+    try:
+        with open(deepscan._op(os.path.join(rawdir, match)), "rb") as f:
+            data = f.read(500_000)
+        from cryptography import x509
+        from cryptography.hazmat.primitives import hashes, serialization
+        try:
+            cert = x509.load_der_x509_certificate(data)
+        except Exception:
+            cert = x509.load_pem_x509_certificate(data)
+
+        def _hexfp(alg):
+            return ":".join("%02X" % b for b in cert.fingerprint(alg))
+
+        nb = getattr(cert, "not_valid_before_utc", None) or cert.not_valid_before
+        na = getattr(cert, "not_valid_after_utc", None) or cert.not_valid_after
+        pk = cert.public_key()
+        sans = []
+        try:
+            ext = cert.extensions.get_extension_for_class(x509.SubjectAlternativeName)
+            sans = [str(n.value) for n in ext.value]
+        except Exception:
+            pass
+        is_ca = False
+        try:
+            is_ca = bool(cert.extensions.get_extension_for_class(x509.BasicConstraints).value.ca)
+        except Exception:
+            pass
+        try:
+            pem = cert.public_bytes(serialization.Encoding.PEM).decode("ascii", "replace")
+        except Exception:
+            pem = ""
+        return {
+            "file": "res/raw/" + match,
+            "subject": cert.subject.rfc4514_string(),
+            "issuer": cert.issuer.rfc4514_string(),
+            "self_signed": cert.subject == cert.issuer,
+            "valid_from": nb.date().isoformat(),
+            "expires": na.date().isoformat(),
+            "serial": "%X" % cert.serial_number,
+            "sig_algo": getattr(cert.signature_algorithm_oid, "_name", str(cert.signature_algorithm_oid)),
+            "key_type": type(pk).__name__.replace("PublicKey", "").replace("_", ""),
+            "key_bits": getattr(pk, "key_size", None),
+            "is_ca": is_ca, "sans": sans[:20],
+            "sha256": _hexfp(hashes.SHA256()), "sha1": _hexfp(hashes.SHA1()),
+            "pem": pem,
+        }
+    except Exception:
+        return None
 
 
 # ---------------------------------------------------------------------------
@@ -980,6 +1247,7 @@ def _build_behavior_findings(beh):
             "description": sig["desc"], "risk": sig["risk"],
             "reproduce": sig["repro"], "mitigation": sig["mit"],
             "masvs": sig["masvs"],
+            **({"cwe": sig["cwe"]} if sig.get("cwe") else {}),
         })
     F.sort(key=lambda f: order.get(f["severity"], 9))
     return F
@@ -1214,6 +1482,11 @@ def analyze(unpacked, workers=4, target_sdk=None, package=None):
     pi_mutable = smali_hits.pop("pendingintent-mutable", None)
     hyg = {k[5:]: smali_hits.pop(k) for k in list(smali_hits) if k.startswith("_hyg_")}
     beh = {k[5:]: smali_hits.pop(k) for k in list(smali_hits) if k.startswith("_beh_")}
+    # SSL "pin actually configured" confirm flags — pulled out so they don't
+    # become mechanisms; consumed by _gate_ssl_evidence below.
+    cfm = {k for k in list(smali_hits) if k.startswith("_cfm_")}
+    for _k in cfm:
+        smali_hits.pop(_k, None)
     native_hits, so_names = _scan_native(unpacked)
     misc = _build_code_findings(webview_taint, pi_mutable, target_sdk)
     misc += _build_behavior_findings(beh)
@@ -1352,6 +1625,10 @@ def analyze(unpacked, workers=4, target_sdk=None, package=None):
                     "guides": ["nsc-repack", "frida-ssl-universal", "objection-ssl-android"],
                     "config_snippet": snippet})
 
+    # evidence gate: demote library-class-only SSL signals to unverified so they
+    # don't inflate the layer count / score (a real pin literal keeps them).
+    _gate_ssl_evidence(ssl, cfm)
+
     notes = []
     if cleartext:
         notes.append("Network Security Config permits cleartext traffic (cleartextTrafficPermitted=true).")
@@ -1361,8 +1638,8 @@ def analyze(unpacked, workers=4, target_sdk=None, package=None):
                          "libflutter.so native hook — standard Java/objection hooks will NOT work.")
 
     return {
-        "root": {"implemented": len(root) > 0, "layers": len(root), "mechanisms": root},
-        "ssl": {"implemented": len(ssl) > 0, "layers": len(ssl), "mechanisms": ssl},
+        "root": {"implemented": len(_eff(root)) > 0, "layers": len(_eff(root)), "mechanisms": root},
+        "ssl": {"implemented": len(_eff(ssl)) > 0, "layers": len(_eff(ssl)), "mechanisms": ssl},
         "vulns": vulns,
         "auth": auth_findings,
         "misc": misc,

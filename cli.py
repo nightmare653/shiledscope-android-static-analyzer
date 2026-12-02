@@ -107,6 +107,56 @@ def _print_summary(r):
                   if e.get("severity") in ("high", "medium") and e.get("category") != "third-party"][:12]:
             print("  " + _SEV_COLOR.get(e["severity"], str)("[%s]" % e["category_name"]) + " " + e["value"][:90])
 
+    dom = r.get("domains") or {}
+    if dom.get("count"):
+        extras = []
+        if dom.get("internal"):
+            extras.append(yellow("%d internal" % len(dom["internal"])))
+        if dom.get("dynamic_dns"):
+            extras.append(red("%d dynamic-DNS" % len(dom["dynamic_dns"])))
+        if dom.get("suspect_tld"):
+            extras.append("%d suspect-TLD" % len(dom["suspect_tld"]))
+        line = "%d host(s)" % dom["count"] + (("  (" + ", ".join(extras) + ")") if extras else "")
+        print("\n" + bold("Domain intel: ") + line)
+        for h in dom.get("hosts", [])[:10]:
+            prov = (dim(" · " + h["provider"])) if h.get("provider") else ""
+            fl = (dim("  [" + ",".join(h["flags"]) + "]")) if h.get("flags") else ""
+            geo = (dim("  " + ",".join(h.get("geo", [])))) if h.get("geo") else ""
+            print("  " + h["host"] + prov + fl + geo)
+    fb = r.get("firebase_probe")
+    if fb:
+        openn = [p for p in fb if p["readable"]]
+        print("\n" + bold("Firebase probe: ")
+              + (red("%d OPEN database(s)!" % len(openn)) if openn else "none publicly readable"))
+        for p in openn[:5]:
+            print("  " + red("OPEN ") + p["url"])
+
+    ti = r.get("threat_intel") or {}
+    if ti:
+        vt = ti.get("virustotal") or {}
+        if vt.get("found"):
+            flagged = (vt.get("malicious", 0) + vt.get("suspicious", 0))
+            print("\n" + bold("VirusTotal: ") + (red("%d malicious / %d suspicious" %
+                  (vt.get("malicious", 0), vt.get("suspicious", 0))) if flagged else green("clean")))
+        elif vt.get("error"):
+            print("\n" + bold("VirusTotal: ") + dim(vt["error"]))
+        yr = ti.get("yara") or {}
+        if yr.get("matches"):
+            print(bold("YARA: ") + red("%d match(es): " % len(yr["matches"]))
+                  + ", ".join(m["rule"] for m in yr["matches"][:6]))
+        elif yr.get("error"):
+            print(bold("YARA: ") + dim(yr["error"]))
+
+    priv = r.get("privacy") or {}
+    if priv.get("tracker_count") or priv.get("data_collected"):
+        cats = ", ".join("%s: %d" % (c, n) for c, n in sorted((priv.get("categories") or {}).items()))
+        print("\n" + bold("Privacy: ") + "%d tracker(s)%s" % (
+            priv.get("tracker_count", 0), ("  [%s]" % cats) if cats else ""))
+        for t in priv.get("trackers", [])[:12]:
+            print(dim("  - ") + "%s %s" % (t["name"], dim("(%s)" % t["category"])))
+        if priv.get("data_collected"):
+            print(dim("  data (via permissions): ") + ", ".join(priv["data_collected"]))
+
     fr = r.get("frida", {})
     if fr and fr.get("command"):
         print("\n" + bold("Frida bypass: ") + fr["command"])
@@ -139,13 +189,89 @@ def _print_tool_status(rs, to=sys.stdout):
     if missing:
         print(bold("\n  Install steps (for this OS):"), file=to)
         for r in sorted(missing, key=lambda x: tier_order.get(x["tier"], 9)):
-            if r["install"]:
-                tier = red("REQUIRED") if r["tier"] == "required" else (
-                    yellow("recommended") if r["tier"] == "recommended" else dim("optional"))
-                print("    - %s [%s]:" % (bold(r["label"]), tier), file=to)
-                print("        %s" % r["install"], file=to)
+            steps = r.get("steps") or ([r["install"]] if r.get("install") else [])
+            if not steps:
+                continue
+            tier = red("REQUIRED") if r["tier"] == "required" else (
+                yellow("recommended") if r["tier"] == "recommended" else dim("optional"))
+            print("\n    %s [%s]:" % (bold(r["label"]), tier), file=to)
+            for i, s in enumerate(steps, 1):
+                is_cmd = s.strip().split(" ", 1)[0] in ("setx", "winget", "export", "pip",
+                                                        "brew", "sudo", "apt", "choco", "scoop")
+                if is_cmd:
+                    print("        $ " + cyan(s), file=to)
+                else:
+                    print("      %2d. %s" % (i, s.replace("`", "")), file=to)
     else:
         print(green("\n  All tools present — nothing to install."), file=to)
+
+
+def _print_diff(d):
+    sd = d.get("score_delta", 0)
+    arrow = green("▲%d" % sd) if sd > 0 else red("▼%d" % abs(sd)) if sd < 0 else "0"
+    print(bold("\nShieldScope diff  %s → %s" % (d.get("file_old") or "old", d.get("file_new") or "new")))
+    print("score: %s → %s  (%s)" % (d.get("score_old"), d.get("score_new"), arrow))
+    print("\n" + bold("NEW findings (%d): " % d["added_count"])
+          + ", ".join("%s %s" % (v, k) for k, v in sorted(d["added_by_severity"].items())))
+    for f in d["added"][:30]:
+        print("  " + _SEV_COLOR.get(f.get("severity"), str)("[+%s]" % f.get("severity")) + " " + f.get("title", "?"))
+    print("\n" + bold("RESOLVED findings (%d): " % d["removed_count"])
+          + ", ".join("%s %s" % (v, k) for k, v in sorted(d["removed_by_severity"].items())))
+    for f in d["removed"][:20]:
+        print("  " + dim("[-%s] %s" % (f.get("severity"), f.get("title", "?"))))
+    for bucket in ("root", "ssl"):
+        ch = d["mechanisms"][bucket]
+        if ch["added"] or ch["removed"]:
+            print("\n" + bold("%s mechanisms: " % bucket.upper())
+                  + (green("+" + ", ".join(ch["added"])) if ch["added"] else "")
+                  + ("  " + red("-" + ", ".join(ch["removed"])) if ch["removed"] else ""))
+
+
+def _print_dynamic(r):
+    print(bold("\nShieldScope — dynamic capture  (%s)" % (r.get("package") or "")))
+    st = r.get("stats", {})
+    print(dim("lines: %d  pids: %s" % (st.get("lines", 0), ", ".join(r.get("pids", [])) or "-")))
+    finds = r.get("findings", [])
+    print("\n" + bold("Runtime findings (%d):" % len(finds)))
+    if not finds:
+        print(dim("  (nothing flagged in this capture)"))
+    for f in finds:
+        col = _SEV_COLOR.get(f["severity"], str)
+        print("  " + col("[%s]" % f["severity"]) + " %s  x%d" % (f["title"], f["count"]))
+        if f.get("values"):
+            print(dim("      " + " | ".join(f["values"][:4])))
+    cors = r.get("correlations", [])
+    if cors:
+        print("\n" + bold("Static ↔ dynamic correlation:"))
+        mark = {"confirm": green("✓"), "contradict": red("✗"),
+                "leak-source": yellow("!"), "note": dim("·")}
+        for c in cors:
+            print("  " + mark.get(c["kind"], "·") + " " + c["text"])
+    doms = r.get("domains", {})
+    if doms:
+        print("\n" + bold("Domains seen:"))
+        for d, n in list(doms.items())[:12]:
+            print("  %5d  %s" % (n, d))
+
+
+def _print_data(r):
+    print(bold("\nShieldScope — data-at-rest  (%s)" % (r.get("package") or "")))
+    print(dim("access: %s" % r.get("access", "?")))
+    st = r.get("stats", {})
+    print(dim("listed %d entries · read %d files · %d dirs"
+              % (st.get("listed", 0), st.get("read", 0), st.get("dirs", 0))))
+    finds = r.get("findings", [])
+    print("\n" + bold("Data-at-rest findings (%d):" % len(finds)))
+    if not finds:
+        print(dim("  (nothing sensitive found in the files read)"))
+    for f in finds:
+        col = _SEV_COLOR.get(f["severity"], str)
+        print("  " + col("[%s]" % f["severity"]) + " %s  x%d" % (f["title"], f["count"]))
+        print(dim("      " + f["why"]))
+        for ex in f.get("examples", [])[:4]:
+            loc = ex.get("path", "")
+            det = ("  —  " + ex["detail"]) if ex.get("detail") else ""
+            print(dim("        %s%s" % (loc, det)))
 
 
 def main(argv=None):
@@ -163,11 +289,139 @@ def main(argv=None):
     ap.add_argument("--validate-secrets", action="store_true",
                     help="OPT-IN: probe discovered vendor keys with a read-only API call to "
                          "confirm which are LIVE (network; authorized testing only)")
+    ap.add_argument("--probe-firebase", action="store_true",
+                    help="OPT-IN: GET <db>/.json on discovered Firebase URLs to confirm public "
+                         "read access (network; authorized testing only)")
+    ap.add_argument("--resolve-hosts", action="store_true",
+                    help="OPT-IN: DNS-resolve harvested hosts (+ GeoIP if SHIELDSCOPE_GEOIP_DB is set)")
+    ap.add_argument("--threat-intel", action="store_true",
+                    help="OPT-IN: VirusTotal hash lookup (SHIELDSCOPE_VT_APIKEY) + YARA scan "
+                         "(SHIELDSCOPE_YARA_RULES); network / optional yara-python")
+    ap.add_argument("--diff", nargs=2, metavar=("OLD_JSON", "NEW_JSON"),
+                    help="compare two prior --json results (added/removed findings, score delta) and exit")
+    ap.add_argument("--fail-on-new", choices=["high", "medium", "low"],
+                    help="with --diff: exit non-zero if any NEW finding at/above this severity appeared (CI gate)")
+    # --- dynamic analysis (runtime, via adb) ---
+    ap.add_argument("--dynamic", action="store_true",
+                    help="DYNAMIC: capture runtime behaviour from a connected device via adb "
+                         "(use with -p/--package)")
+    ap.add_argument("--list-devices", action="store_true",
+                    help="list connected adb devices and exit")
+    ap.add_argument("-p", "--package", help="dynamic: app package to watch (e.g. com.example.app)")
+    ap.add_argument("-s", "--serial", help="dynamic: adb device serial (when several are connected)")
+    ap.add_argument("--duration", type=int, default=30, help="dynamic: capture seconds (default 30)")
+    ap.add_argument("--correlate", metavar="STATIC_JSON",
+                    help="dynamic: a prior static --json result to correlate runtime hits against")
+    ap.add_argument("--no-clear", action="store_true", help="dynamic: don't clear the logcat buffer first")
+    ap.add_argument("--relaunch", action="store_true", help="dynamic: relaunch the app before capture")
+    ap.add_argument("--inspect-data", action="store_true",
+                    help="DYNAMIC: read the app's private data dir (/data/data/<pkg>) via "
+                         "adb and flag secrets at rest, world-readable files and unencrypted "
+                         "DBs (needs run-as on a debuggable app, or a rooted device). Use with -p")
+    ap.add_argument("--pull-data", metavar="DIR",
+                    help="DYNAMIC: download the whole /data/data/<pkg> sandbox to DIR as a "
+                         ".tar (via adb run-as/root). Use with -p; add --extract to unpack it")
+    ap.add_argument("--extract", action="store_true",
+                    help="with --pull-data: also unpack the .tar into DIR/<pkg>_data/")
     args = ap.parse_args(argv)
 
     if args.check_tools:
         from analyzer import tool_readiness
         _print_tool_status(tool_readiness())
+        return 0
+
+    if args.diff:
+        from analyzer import diff as diffmod
+        try:
+            with open(args.diff[0], encoding="utf-8") as fh:
+                old = json.load(fh)
+            with open(args.diff[1], encoding="utf-8") as fh:
+                new = json.load(fh)
+        except (OSError, ValueError) as e:
+            print(red("diff error: %s" % e), file=sys.stderr)
+            return 2
+        d = diffmod.diff(old, new)
+        if args.json:
+            with open(args.json, "w", encoding="utf-8") as fh:
+                json.dump(d, fh, indent=2)
+        if not args.quiet:
+            _print_diff(d)
+        if args.fail_on_new and diffmod.exceeds(d, args.fail_on_new):
+            return 3
+        return 0
+
+    if args.pull_data:
+        from analyzer import dynamic
+        if not args.package:
+            ap.error("--pull-data requires -p/--package")
+        if not args.quiet:
+            print(dim("Pulling /data/data/%s → %s …" % (args.package, args.pull_data)),
+                  file=sys.stderr, flush=True)
+        r = dynamic.pull_data(args.serial, args.package, args.pull_data, extract=args.extract)
+        if not r.get("ok"):
+            print(red("pull error: " + r.get("error", "?")), file=sys.stderr)
+            return 1
+        mb = r["bytes"] / 1048576.0
+        print(green("✓ saved ") + "%s  (%.1f MB, %s)" % (r["tar"], mb, r.get("access", "")))
+        if r.get("dir"):
+            print(green("✓ extracted ") + "%d file(s) → %s" % (r.get("files", 0), r["dir"]))
+        elif r.get("extract_error"):
+            print(red("extract failed: " + r["extract_error"]), file=sys.stderr)
+        return 0
+
+    if args.inspect_data:
+        from analyzer import dynamic
+        if not args.package:
+            ap.error("--inspect-data requires -p/--package")
+        if not args.quiet:
+            print(dim("Inspecting /data/data/%s on device …" % args.package),
+                  file=sys.stderr, flush=True)
+        r = dynamic.inspect_data(args.serial, args.package)
+        if not r.get("ok"):
+            print(red("data inspection error: " + r.get("error", "?")), file=sys.stderr)
+            return 1
+        if args.json:
+            with open(args.json, "w", encoding="utf-8") as fh:
+                json.dump(r, fh, indent=2)
+            if not args.quiet:
+                print(dim("wrote " + args.json), file=sys.stderr)
+        if not args.quiet:
+            _print_data(r)
+        return 0
+
+    if args.list_devices:
+        from analyzer import dynamic
+        devs = dynamic.adb_devices()
+        if not devs:
+            print(dim("no adb devices (is an emulator/device connected?)"))
+        for d in devs:
+            print("%s\t%s" % (d["serial"], d["state"]))
+        return 0
+
+    if args.dynamic:
+        from analyzer import dynamic
+        if not args.package:
+            ap.error("--dynamic requires -p/--package")
+        static_result = None
+        if args.correlate:
+            with open(args.correlate, encoding="utf-8") as fh:
+                static_result = json.load(fh)
+        if not args.quiet:
+            print(dim("Capturing %ds of logcat for %s … use the app now."
+                      % (args.duration, args.package)), file=sys.stderr, flush=True)
+        r = dynamic.run(args.serial, args.package, duration=args.duration,
+                        clear=not args.no_clear, relaunch=args.relaunch,
+                        static_result=static_result)
+        if not r.get("ok"):
+            print(red("dynamic error: " + r.get("error", "?")), file=sys.stderr)
+            return 1
+        if args.json:
+            with open(args.json, "w", encoding="utf-8") as fh:
+                json.dump(r, fh, indent=2)
+            if not args.quiet:
+                print(dim("wrote " + args.json), file=sys.stderr)
+        if not args.quiet:
+            _print_dynamic(r)
         return 0
 
     if not args.target:
@@ -185,6 +439,12 @@ def main(argv=None):
             print(dim("  run `shieldscope --check-tools` for details & install steps"), file=sys.stderr)
         print(dim("Analyzing %s … (large apps take several minutes)" % os.path.basename(args.target)),
               file=sys.stderr, flush=True)
+    if args.probe_firebase:
+        os.environ["SHIELDSCOPE_PROBE_FIREBASE"] = "1"
+    if args.resolve_hosts:
+        os.environ["SHIELDSCOPE_RESOLVE_HOSTS"] = "1"
+    if args.threat_intel:
+        os.environ["SHIELDSCOPE_THREAT_INTEL"] = "1"
     r = analyze_file(args.target, original_name=os.path.basename(args.target),
                      keep_workdir=args.keep_decompiled,
                      validate_secrets=args.validate_secrets)

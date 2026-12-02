@@ -64,9 +64,22 @@ def _meta(apk_path):
             meta["permissions_count"] = len(a.get_permissions() or [])
         except Exception:
             pass
+        def _mattr(tag, name):
+            # androguard 3.x get_element() -> 4.x get_attribute_value(); support both.
+            for meth in ("get_element", "get_attribute_value"):
+                fn = getattr(a, meth, None)
+                if fn is None:
+                    continue
+                try:
+                    v = fn(tag, name)
+                except Exception:
+                    continue
+                if v not in (None, ""):
+                    return v
+            return None
         try:
-            meta["nsc_referenced"] = bool(a.get_element("application", "networkSecurityConfig"))
-            dbg = a.get_element("application", "debuggable")
+            meta["nsc_referenced"] = bool(_mattr("application", "networkSecurityConfig"))
+            dbg = _mattr("application", "debuggable")
             meta["debuggable"] = (str(dbg).lower() == "true") if dbg is not None else None
         except Exception:
             pass

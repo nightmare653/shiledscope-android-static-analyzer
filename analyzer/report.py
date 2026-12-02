@@ -29,7 +29,7 @@ def _sha256(path):
 
 
 # Bump when detection/scanning logic changes so the on-disk cache self-invalidates.
-_ENGINE_VERSION = "2026.10-8"
+_ENGINE_VERSION = "2026.10-10"
 
 
 def _cache_dir():
@@ -79,6 +79,24 @@ def _post_validate(result, flag):
     try:
         from . import validate as _val
         _val.validate_result(result)
+    except Exception:
+        pass
+
+
+def _post_firebase(result):
+    """Optionally probe Firebase RTDB URLs for public read (network, opt-in)."""
+    try:
+        from . import domains as _dom
+        _dom.apply_firebase_probe(result)
+    except Exception:
+        pass
+
+
+def _post_threatintel(result, path):
+    """Optionally run VirusTotal hash lookup + YARA scan (opt-in)."""
+    try:
+        from . import threatintel as _ti
+        _ti.run(result, path)
     except Exception:
         pass
 
@@ -170,6 +188,7 @@ _MASVS_BY_CAT = {
     "secret": "MASVS-STORAGE-1", "crypto": "MASVS-CRYPTO-2", "pii": "MASVS-PRIVACY-1",
     "config": "MASVS-PLATFORM-1", "permission": "MASVS-PLATFORM-1",
     "storage": "MASVS-STORAGE-1", "signing": "MASVS-RESILIENCE-3",
+    "platform": "MASVS-PLATFORM-1",
 }
 
 
@@ -242,17 +261,39 @@ def _score(result):
     score = 0
     for bucket in ("root", "ssl"):
         for m in result.get(bucket, {}).get("mechanisms", []):
+            # presence-only / debunked mechanisms (a library class is on the
+            # classpath but nothing confirms the app uses it, or it was shown to
+            # be trust-all) earn token credit only — they must not read as strong
+            # protection.
+            if m.get("unverified") or m.get("verified") is False:
+                score += 2
+                continue
             score += weight.get(m.get("confidence"), 8)
             score += layer_bonus.get(m.get("layer"), 0)
     score = min(score, 100)
 
-    # does any finding disable TLS validation?
-    trustall = [f for f in (result.get("extra") or [])
-                if str(f.get("id", "")).startswith("trustall-")]
-    capped = False
-    if trustall and score > 40:
-        score = 40
-        capped = True
+    # Critical weaknesses CAP the headline no matter how many defences exist —
+    # otherwise an app that is trivial to intercept still reads "Very strong".
+    # The score measures tamper/intercept resistance; a missing or broken network
+    # defence is exactly what lets a tester read the traffic.
+    extra = result.get("extra") or []
+    caps = []  # (max_score, plain-English reason)
+    trustall = [f for f in extra if str(f.get("id", "")).startswith("trustall-")]
+    if trustall:
+        caps.append((40, "the app turns OFF certificate checking in %d place%s, so anyone on the "
+                     "network can read its traffic with a simple proxy"
+                     % (len(trustall), "s" if len(trustall) != 1 else "")))
+    if not result.get("ssl", {}).get("implemented"):
+        caps.append((54, "the app does NOT pin certificates, so its HTTPS traffic can be read by "
+                     "installing a proxy's CA (see the SSL / Certificate pinning section)"))
+    if any(f.get("id") == "debuggable" for f in extra):
+        caps.append((54, "the app ships in debuggable mode, which lets anyone attach a debugger and "
+                     "read it at runtime"))
+
+    cap_reason = None
+    if caps:
+        cap_score, cap_reason = min(caps, key=lambda c: c[0])
+        score = min(score, cap_score)
 
     if score == 0:
         rating = "None detected"
@@ -264,9 +305,8 @@ def _score(result):
         rating = "Strong"
     else:
         rating = "Very strong"
-    if capped:
-        rating += " (capped: TLS validation disabled in %d class%s)" % (
-            len(trustall), "es" if len(trustall) != 1 else "")
+    if cap_reason:
+        rating += " — capped because %s" % cap_reason
     return score, rating
 
 
@@ -304,6 +344,8 @@ def analyze_file(path, original_name=None, keep_workdir=False, validate_secrets=
             cached.setdefault("file", {})["name"] = original_name or os.path.basename(path)
             cached["tool_status"] = tools_mod.readiness()   # reflect current env, not cache time
             _post_validate(cached, validate_secrets)
+            _post_firebase(cached)
+            _post_threatintel(cached, path)
             return cached
 
     workdir = None
@@ -353,4 +395,6 @@ def analyze_file(path, original_name=None, keep_workdir=False, validate_secrets=
         _cache_store(sha, result)
     result["tool_status"] = tools_mod.readiness()
     _post_validate(result, validate_secrets)
+    _post_firebase(result)
+    _post_threatintel(result, path)
     return result
